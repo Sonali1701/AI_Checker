@@ -1,15 +1,19 @@
-# FastAPI stack (server.py — the primary app)
+# FastAPI backend used by the Windows desktop build and hosted web build
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
-# Streamlit kept for the legacy app.py; remove once fully migrated.
-streamlit>=1.32
-anthropic>=0.45
 pymupdf>=1.24
 pillow>=10.0
+# iPhone photos: iOS uploads HEIC from the camera roll by default (23 Nov 2026).
+pillow-heif>=1.8
+numpy>=1.26
 pydantic>=2.0
-python-dotenv>=1.0
 requests>=2.31
-google-genai>=2.0,<3   # 2.x supports ThinkingConfig.thinking_budget (the Pro cost lever)
-google-api-python-client>=2.0
-google-auth>=2.0
+# Integrated spreadsheet / portal workflow (system Chrome is reused)
+playwright>=1.40
+pandas>=2.1
+openpyxl>=3.1
+# School of Innovation submissions: Word documents, and Power BI data models
+# (XPress9-compressed; MIT, https://github.com/Hugoberry/xpress9-python)
+python-docx>=0.8
+xpress9>=0.3.9
