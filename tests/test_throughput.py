@@ -93,12 +93,13 @@ finally:
     grader.orientation_probe = _orig
 
 print("\n== throttling us for our own concurrency is not a page-losing error ==")
-check("429 retries", 429 in pw_access._RETRY_STATUSES)
+check("429 retries", 429 in pw_access._CAPACITY_STATUSES
+      and int(pw_access.CAPACITY_RETRIES or 0) > 0)
 for code in (500, 502, 503, 504):
     check(f"{code} is not replayed after ambiguous dispatch",
-          code not in pw_access._RETRY_STATUSES)
-check("a real refusal still fails fast", 403 not in pw_access._RETRY_STATUSES)
-check("and so does a bad request", 400 not in pw_access._RETRY_STATUSES)
+          code not in pw_access._CAPACITY_STATUSES)
+check("a real refusal still fails fast", 403 not in pw_access._CAPACITY_STATUSES)
+check("and so does a bad request", 400 not in pw_access._CAPACITY_STATUSES)
 check("retries back off rather than hammering",
       pw_access._RETRY_ATTEMPTS >= 3 and pw_access._RETRY_BACKOFF_SECONDS >= 1.0,
       f"{pw_access._RETRY_ATTEMPTS} attempts, {pw_access._RETRY_BACKOFF_SECONDS}s base")
@@ -111,7 +112,7 @@ check("an 18-page booklet takes 3 waves, not 5",
       -(-18 // mathpix._OCR_CONCURRENCY) == 3,
       f"{-(-18 // mathpix._OCR_CONCURRENCY)} waves")
 check("raising it is only safe because 429 retries",
-      429 in pw_access._RETRY_STATUSES,
+      429 in pw_access._CAPACITY_STATUSES and int(pw_access.CAPACITY_RETRIES or 0) > 0,
       "without this, more concurrency means more silently lost pages")
 
 print()

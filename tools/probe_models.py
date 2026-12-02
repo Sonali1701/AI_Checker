@@ -28,6 +28,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import pw_access
+import pw_proxy_setup  # noqa: F401  (kit switches, see that module)
 from pipeline import PROXY_CLAUDE_MODELS
 
 # Everything worth asking about: what we route to today, plus the newer ids we would

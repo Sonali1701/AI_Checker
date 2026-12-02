@@ -26,8 +26,11 @@ def main():
              'presentation_layout','pipeline','server','strict_grading','teacher_layout','wording',
              'answer_inventory','answer_map','evidence_repair','objective_locations','key_answers','mathpix',
              'selective_verification','exam_package','costs','language_marks','grading_engine',
-             'pdf_page_ranges','integrated_workflow','skills_workflow','skills_portal','pdf_thread_guard','pdf_safety','commerce_feedback','rubrics','remark_quality',
+             'pdf_page_ranges','integrated_workflow','skills_workflow','skills_portal','skills_report','skills_cohorts','pdf_thread_guard','pdf_safety','commerce_feedback','rubrics','remark_quality',
              'preflight','value_recheck','objective_confirm','key_rubric','vidyapeeth_intake','vidyapeeth_fields',
+             # The PW proxy kit and the switches it needs: a build carrying a stale
+             # pw_access.py looks healthy from outside but calls the proxy the old way.
+             'pw_access','pw_proxy_setup',
              'result_export','bulk','marking_settings','repeated_pages',
              'portal_vendor.data_filler','portal_vendor.rejection_browser',
              'portal_vendor.rejection_comments','portal_vendor.match_paper',

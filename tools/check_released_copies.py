@@ -21,6 +21,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fitz  # noqa: E402
 
 from remark_quality import fragment_problem, remark_quality_problem  # noqa: E402
+from wording import question_label  # noqa: E402
+
+# Checks that record a POLICY decision rather than a fault on the sheet. A CA copy is
+# held because categories/ca.py sets auto_release=False, which is deliberate and true of
+# every CA copy, so scoring it as a defect drowns the rows that can be acted on.
+POLICY_CHECKS = frozenset({"released, not held", "no warning on the result"})
 
 STRIP_MIN_WIDTH = 175.0
 STRIP_FRACTION = 0.24
@@ -106,9 +112,16 @@ def check_copy(slug: str, case_dir: str, official_total: float | None) -> list[t
     questions = r.get("questions") or []
     add("every question carries a score", all("score" in q for q in questions), len(questions))
     part_sum = sum(float(q.get("score") or 0) for q in questions)
+    # Against score_exact, not score. `score` is the display value, rounded to the whole
+    # mark the student is shown; `score_exact` is the sum the questions actually carry.
+    # Comparing with `score` failed 10 of 17 copies in ca_b162 for half and quarter-mark
+    # rounding that is deliberate: F07 parts 18.5 shown as 19, F15 parts 17.25 shown as
+    # 17. score_exact matched the parts sum on every one of the 17.
+    exact = r.get("score_exact")
+    against = float(exact) if exact is not None else (float(score) if score is not None else None)
     add("question scores add up to the total",
-        score is not None and abs(part_sum - float(score)) < 0.05,
-        f"parts {part_sum:g} vs total {score}")
+        against is not None and abs(part_sum - against) < 0.05,
+        f"parts {part_sum:g} vs {'score_exact' if exact is not None else 'total'} {against}")
 
     # Feedback a student would actually read.
     bad_quality = [f"{q.get('q')}: {remark_quality_problem(q.get('remark'))}"
@@ -119,6 +132,49 @@ def check_copy(slug: str, case_dir: str, official_total: float | None) -> list[t
     fragments = [f"{q.get('q')}: {q.get('remark')!r}" for q in questions
                  if fragment_problem(q.get("remark"))]
     add("no remark is a fragment naming nothing", not fragments, "; ".join(fragments[:3]))
+
+    # The two things the 25 Nov CA faculty round failed copies for that nothing here
+    # was asking about. Both need report.json (status.json's question rows carry only
+    # q/score/max/remark), so both are skipped rather than guessed at when it is absent.
+    report = None
+    report_path = os.path.join(case_dir, "report.json")
+    if os.path.isfile(report_path):
+        try:
+            report = json.load(open(report_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            report = None
+    if report is not None:
+        report_questions = report.get("questions") or []
+        # "In descriptive part step marks are not mentioned in all questions."
+        # (two examiners, same sentence, CA rows 17 and 20). criteria ARE the per-step
+        # ticks, so a multi-mark descriptive answer without them shows a total only.
+        no_steps = report.get("step_detail_missing")
+        if no_steps is None:
+            no_steps = [str(q.get("qid") or "") for q in report_questions
+                        if not q.get("objective")
+                        and float(q.get("max_score") or 0) > 1
+                        and not (q.get("criteria") or [])]
+        add("every multi-mark descriptive answer shows its step marks", not no_steps,
+            f"{len(no_steps)} without steps: " + ", ".join(list(no_steps)[:8]))
+
+        # "there is overlapping of comments" / "some of the comments are not
+        # understandable as there is overlap" (Bihar and UP English, 22 of 50
+        # complaints). Same 15%-of-the-smaller-area rule grading_quality gates on.
+        notes = [row for row in (report.get("render_manifest") or [])
+                 if row.get("role") == "feedback" and row.get("bbox")]
+        clashes = []
+        for i, first in enumerate(notes):
+            box_a = fitz.Rect(first["bbox"])
+            for second in notes[i + 1:]:
+                if second.get("page") != first.get("page"):
+                    continue
+                box_b = fitz.Rect(second["bbox"])
+                hit = box_a & box_b
+                if (not hit.is_empty
+                        and hit.get_area() > 0.15 * min(box_a.get_area(), box_b.get_area())):
+                    clashes.append(f"{first.get('qid')}/{second.get('qid')}")
+        add("no two margin comments are written over each other", not clashes,
+            f"{len(clashes)} overlapping pair(s): " + ", ".join(clashes[:6]))
 
     pdfs = [f for f in os.listdir(case_dir) if f.lower().endswith(".pdf")]
     if not pdfs:
@@ -132,7 +188,13 @@ def check_copy(slug: str, case_dir: str, official_total: float | None) -> list[t
     add("every character on the copy is drawable", not exotic, "".join(exotic)[:40])
 
     qids = [str(q.get("q") or "") for q in questions]
-    missing = [q for q in qids if q and q not in text]
+    # Compare against the label the PDF actually PRINTS, not the internal id. The copy
+    # renders "Q1.a" as "Q1(a)" (wording.question_label), so a straight substring test
+    # reported every CA paper with lettered sub-parts as missing all of its questions:
+    # 17 of 17 copies in ca_b162, every one of them a false alarm. A check that fails
+    # whatever it is shown teaches the team to ignore it, which is worse than no check.
+    missing = [q for q in qids
+               if q and q not in text and question_label(q) not in text]
     add("every scored question is named on the copy", not missing, ", ".join(missing[:8]))
 
     # Marks on the student's own answer, not only stacked in the margin.
@@ -252,6 +314,8 @@ def main() -> None:
     ap.add_argument("--dir", required=True)
     ap.add_argument("--totals", default="",
                     help="slug=total,slug=total — the paper's official marks")
+    ap.add_argument("--summary-only", action="store_true",
+                    help="print the per-requirement scorecard alone, not every copy")
     args = ap.parse_args()
 
     totals = {}
@@ -263,15 +327,67 @@ def main() -> None:
     slugs = sorted(d for d in os.listdir(args.dir)
                    if os.path.isdir(os.path.join(args.dir, d)))
     failures = 0
+    # name -> [copies that reached this check, copies that passed it], insertion-ordered
+    per_requirement: "dict[str, list[int]]" = {}
+    clean_copies = 0
     for slug in slugs:
-        print("=" * 78)
-        print(slug)
-        for name, ok, detail in check_copy(slug, os.path.join(args.dir, slug),
-                                           totals.get(slug)):
-            print(f"  [{'PASS' if ok else 'FAIL'}] {name}"
-                  + (f" — {detail}" if detail and not ok else
-                     (f"  ({detail})" if detail and "on-answer" in detail else "")))
+        if not args.summary_only:
+            print("=" * 78)
+            print(slug)
+        copy_ok = True
+        for raw_name, ok, detail in check_copy(slug, os.path.join(args.dir, slug),
+                                               totals.get(slug)):
+            # "page 3 objective verdicts read in question order" is one requirement
+            # checked per page, not a new requirement per page. Left apart, a copy with
+            # seven pages added seven scorecard rows of one sample each.
+            name = re.sub(r"^page \d+ ", "page ", raw_name)
+            if not args.summary_only:
+                print(f"  [{'PASS' if ok else 'FAIL'}] {raw_name}"
+                      + (f" — {detail}" if detail and not ok else
+                         (f"  ({detail})" if detail and "on-answer" in detail else "")))
+            tally = per_requirement.setdefault(name, [0, 0])
+            tally[0] += 1
+            tally[1] += 1 if ok else 0
             failures += 0 if ok else 1
+            copy_ok = copy_ok and ok
+        clean_copies += 1 if copy_ok else 0
+
+    # The scorecard. A copy only passes faculty review when EVERY requirement holds at
+    # once, so the batch's pass rate is roughly the product of the rates below, not the
+    # average of them. That is why per-copy totals alone never showed where to spend
+    # effort: 9 requirements at 85% each multiply out to about 23%, which is what the
+    # CA round measured (7 good-to-go of 29). Fix the worst row first - it is the only
+    # move that shifts the product appreciably.
+    print("=" * 78)
+    print("PER-REQUIREMENT SCORECARD (worst first)")
+    print("-" * 78)
+    product = 1.0
+    policy_rows = []
+    for name, (seen, passed) in sorted(per_requirement.items(),
+                                       key=lambda kv: kv[1][1] / max(1, kv[1][0])):
+        rate = passed / max(1, seen)
+        if name in POLICY_CHECKS:
+            policy_rows.append((name, rate, passed, seen))
+            continue
+        product *= rate
+        bar = "#" * int(round(rate * 20))
+        print(f"  {rate:>5.0%} {bar:<20} {name}  ({passed}/{seen})")
+    if policy_rows:
+        # A CA copy is held because categories/ca.py says CA output is a first draft,
+        # not because anything on the sheet is wrong. Counting that as a defect put the
+        # product at 0% and hid every row that can actually be worked on.
+        print("-" * 78)
+        print("  not quality, policy (auto_release=False for this category):")
+        for name, rate, passed, seen in policy_rows:
+            print(f"  {rate:>5.0%} {'':<20} {name}  ({passed}/{seen})")
+    print("-" * 78)
+    quality_count = len(per_requirement) - len(policy_rows)
+    print(f"  {quality_count} quality requirements measured over {len(slugs)} copies")
+    if slugs:
+        print(f"  copies meeting every quality requirement : {clean_copies}/{len(slugs)} "
+              f"({clean_copies / len(slugs):.0%})")
+        print(f"  product of the quality rates above       : {product:.0%}   "
+              "<- what the pass rate tends to, if they fail independently")
     print("=" * 78)
     print(f"{len(slugs)} copies checked, {failures} problem(s)")
     raise SystemExit(1 if failures else 0)

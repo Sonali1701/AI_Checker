@@ -266,7 +266,8 @@ def read_answer_inventory(package, ocr_pages, student_pngs, *, google_token, tas
                                  filename=filename, count=max(1, len(student_pngs or [])))
             break
         except pw_access.PWAccessError as exc:
-            if index + 1 < len(attempts) and exc.status_code in (400, 422):
+            if (index + 1 < len(attempts) and exc.status_code in (400, 422)
+                    and "budget" not in str(exc).lower()):
                 log.warning("%s rejected the strict inventory request (%s); retrying plainly",
                             model, exc)
                 continue

@@ -18,6 +18,7 @@ import categories
 import fitz  # PyMuPDF
 import pdf_safety
 import pw_access
+import pw_proxy_setup  # noqa: F401  (kit switches, see that module)
 from categories import subjects as _subjects
 from PIL import Image
 from pydantic import BaseModel, Field, model_validator
@@ -259,6 +260,17 @@ class GradeReport(BaseModel):
     render_manifest_pdf_sha256: str = ""
     render_page_layouts: dict = Field(default_factory=dict)
     rubric_unfixed_qids: list[str] = Field(default_factory=list)
+    step_detail_missing: list[str] = Field(
+        default_factory=list,
+        description="Set by code, never by the model: the qid of every non-objective question "
+                    "worth more than one mark that came back with no criteria, so it carries no "
+                    "step marks on the sheet. The schema calls criteria REQUIRED above one mark, "
+                    "and until 27 Nov 2026 nothing recorded a question that arrived without them. "
+                    "MEASURED on 95 CA copies: 169 of 922 such questions (18%) had none, and only "
+                    "38 were visible anywhere (rubric_unfixed_qids); the other 131 reached the SME "
+                    "silently. Two CA SMEs failed a copy each for exactly this, in the same words: "
+                    "\"In descriptive part step marks are not mentioned in all questions.\"",
+    )
     coverage_recovered_qids: list[str] = Field(default_factory=list)
     commerce_feedback_verification_reasons: dict[str, list[str]] = Field(default_factory=dict)
     commerce_point_order_issues: list[str] = Field(default_factory=list)
@@ -379,6 +391,18 @@ class GradeReport(BaseModel):
                     "checked there when it was not. Non-empty means the question must "
                     "be re-marked, not shipped with marks the page cannot account for.",
     )
+    strip_overflow: list[str] = Field(
+        default_factory=list,
+        description="Set by the renderer, never by the model: \"<qid>|p<page>\" for each "
+                    "margin entry the page's strip had no room left for. Those entries "
+                    "are deliberately NOT drawn. Before 26 Nov 2026 they were written "
+                    "over whatever already occupied that row, which piled every "
+                    "overflowing entry onto one y and made the margin unreadable — the "
+                    "complaint that failed 22 of 23 copies in the Bihar and UP English "
+                    "SME round. Non-empty means the page was crowded, not that anything "
+                    "was lost: the mark is still circled on the answer itself and the "
+                    "reason is still on the cover's \"Where marks were lost\".",
+    )
     maxima_rescaled: bool = Field(
         default=False,
         description="Set by the code, never by the model: the per-question maxima were "
@@ -399,7 +423,21 @@ class GradeReport(BaseModel):
 
 class MarksItem(BaseModel):
     """One gradable sub-part and its maximum marks, read off the question paper."""
-    qid: str = Field(description="Sub-part id: top-level 'Q14'; lettered 'Q16.a'; roman 'Q18.iii'; nested 'Q6.ii.b'.")
+    qid: str = Field(description=(
+        "Sub-part id, carrying THE NUMBER THE PAPER ITSELF PRINTS for this part: "
+        "top-level 'Q14'; lettered 'Q16.a'; roman 'Q18.iii'; nested 'Q6.ii.b'. "
+        "NEVER number straight on across a part boundary. When a paper is divided "
+        "(Part-A/Part-B, Section I/II, Division A/B) and the second part starts its "
+        "questions again at 1, put the part letter in the id and keep the paper's own "
+        "number: Part-B question 2 part (a) is 'QB2.a', NOT 'Q17.a'. Part A's Q1 and "
+        "Part B's QB1 stay separate ids and both read as 'Q1' on the copy, which is "
+        "what the student wrote. CA Inter Auditing Jan 2027, whose instructions say "
+        "'Part-A comprises 15 MCQs', 'Part-B comprises 6 questions having 3 parts "
+        "each' and number Part-B '[Q1 (a), (b), (c)]', was returned as Q16.a..Q21.c. "
+        "Five CA SMEs rejected those copies on 25 Nov 2026 - 'question numbering is "
+        "on continuous basis which is not correct', 'the subjective questions were "
+        "numbered incorrectly', 'subjective question numbering is mismatched with the "
+        "answer key' - because no mark could be matched to a question on the paper."))
     max: float = Field(description="Maximum marks PRINTED on the paper for THIS sub-part only.")
     description: str = Field(default="", description="3-6 word label so a teacher recognises the part.")
     question_type: Literal[
@@ -5298,14 +5336,69 @@ def printed_tag_sum(text: str) -> tuple[float, int]:
     return (round(sum(values), 2), tags_read + len(values) - first_extra)
 
 
+# A line that prices a whole BLOCK of questions instead of one question: "Multiple
+# Choice Questions: [5 Marks]", "SECTION B [20 Marks]". Its tag is the block's total
+# and the questions inside it carry their own tags.
+_BLOCK_HEADING_RE = re.compile(
+    r"multiple\s+choice|objective(?:\s+type)?\s+questions?|very\s+short\s+answer|"
+    r"short\s+answer\s+questions?|long\s+answer\s+questions?|case\s+stud(?:y|ies)|"
+    r"\bsections?\b|\bparts?\s*[-–—:]?\s*[A-E]\b",
+    re.IGNORECASE)
+
+
+def _marks_tags(text: str) -> list[tuple[float, bool]]:
+    """Every bracketed marks tag in order, as (value, its line prices a block)."""
+    out: list[tuple[float, bool]] = []
+    for m in _MARKS_TAG_RE.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_end = text.find("\n", m.end())
+        line = text[line_start:(line_end if line_end >= 0 else len(text))]
+        rest = line[:m.start() - line_start] + line[m.end() - line_start:]
+        out.append((float(m.group(1)), bool(_BLOCK_HEADING_RE.search(rest))))
+    return out
+
+
+def _block_total_tags(tags: list[tuple[float, bool]]) -> set[int]:
+    """Which tags price a block of questions rather than one question.
+
+    Two things have to hold, because either alone would drop a real question's tag:
+    the tag sits on a line naming a block of questions, AND its value is exactly the
+    tags that follow it before the next such line. A genuine 5-mark question would
+    have to be headed like a block and be followed by tags summing to 5.
+
+    MEASURED 2026-11-28 (Victory 2.0 Class 10 ICSE, Subjective Test 05 Physics):
+    Section A's heading "Multiple Choice Questions: [5 Marks]" was counted as a
+    5-mark question, so the operator's correct 15-mark scheme (five 1s, 2 + 1 + 1,
+    and any three of four 2s) was refused as contradicting the paper and 20 copies
+    were skipped on every run with nothing posted to those students.
+    """
+    blocked: set[int] = set()
+    for index, (value, heading) in enumerate(tags):
+        if not heading:
+            continue
+        inside = 0.0
+        for following, next_heading in tags[index + 1:]:
+            if next_heading:
+                break
+            inside += following
+        if inside and abs(inside - value) <= 0.01:
+            blocked.add(index)
+    return blocked
+
+
 def printed_tag_counts(text: str) -> "Counter[float]":
     """How many questions the paper EXPLICITLY tags at each mark value.
 
-    Only the bracketed "(N Marks)" form counts here. printed_tag_sum also folds in
-    bare-line and "2 x 5 = 10" readings, which are inferences; a bracketed tag is
-    the paper stating one question's marks in its own words, with nothing to infer.
+    Only the bracketed "(N Marks)" form counts here, and only where it prices a
+    question: a block heading's total is the tags beneath it counted twice, never a
+    question of its own (_block_total_tags). printed_tag_sum also folds in bare-line
+    and "2 x 5 = 10" readings, which are inferences; a bracketed tag is the paper
+    stating one question's marks in its own words, with nothing to infer.
     """
-    return Counter(float(m.group(1)) for m in _MARKS_TAG_RE.finditer(text or ""))
+    tags = _marks_tags(text or "")
+    blocked = _block_total_tags(tags)
+    return Counter(value for index, (value, _heading) in enumerate(tags)
+                   if index not in blocked)
 
 
 # "N marks each" as part of a product tag: "(3 MCQs x 2 Marks each = 6 Marks)". That
@@ -6113,6 +6206,7 @@ def _strict_json_schema(schema: dict) -> dict:
 _CODE_OWNED_GRADE_REPORT_FIELDS = {
     "evidence_contract", "answer_regions", "placement_risk_qids", "render_manifest",
     "render_requirements", "render_manifest_pdf_sha256", "render_page_layouts", "rubric_unfixed_qids",
+    "step_detail_missing",
     "verified_step_anchors", "verified_step_boxes", "fixed_rubric_rules",
     "coverage_recovered_qids",
     "commerce_feedback_verification_reasons",
@@ -6132,6 +6226,7 @@ _CODE_OWNED_GRADE_REPORT_FIELDS = {
     "choice_candidate_qids",
     "maxima_rescaled",
     "unanchored_step_qids",
+    "strip_overflow",
     "review_reasons",
     "inventory_absent_qids",
     "inventory_disputed_qids",
@@ -6660,7 +6755,8 @@ def _audit_with_gpt(
                                  request=request, filename=filename, count=pages)
             break
         except pw_access.PWAccessError as exc:
-            if index + 1 < len(attempts) and exc.status_code in (400, 422):
+            if (index + 1 < len(attempts) and exc.status_code in (400, 422)
+                    and "budget" not in str(exc).lower()):
                 logging.getLogger(__name__).warning(
                     "%s rejected the strict audit request (%s); retrying plainly",
                     model, exc)

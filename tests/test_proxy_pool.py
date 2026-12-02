@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Calls to the PW proxy reuse a pool of open connections (pw_access._session).
+"""Calls to the PW proxy reuse a pool of open connections (pw_access._http).
 
 MEASURED 2026-10-06 (build 83, three folder runs at once, 75 copies at a time): 110
 TLS handshakes cut short (SSLEOFError), 104 connection resets, failed DNS look-ups,
@@ -70,13 +70,13 @@ class Pool(unittest.TestCase):
 
     def test_no_cookie_is_kept_between_calls(self):
         pw_access._http_post(self.url, json={}, timeout=10)
-        self.assertEqual(len(pw_access._session().cookies), 0)
+        self.assertEqual(len(pw_access._http().cookies), 0)
 
     def test_one_session_per_process(self):
-        self.assertIs(pw_access._session(), pw_access._session())
+        self.assertIs(pw_access._http(), pw_access._http())
 
     def test_only_connections_that_never_opened_are_retried_here(self):
-        adapter = pw_access._session().get_adapter("https://pw-apps-proxy.vercel.app")
+        adapter = pw_access._http().get_adapter("https://pw-apps-proxy.vercel.app")
         retry = adapter.max_retries
         self.assertEqual(retry.connect, pw_access._CONNECT_RETRIES)
         self.assertEqual((retry.read, retry.status, retry.other), (0, 0, 0),

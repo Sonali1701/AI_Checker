@@ -21,6 +21,7 @@ EMPTY = "empty"
 PHOTO = "photo"
 GONE = "gone"
 WRONG_TYPE = "wrong_type"
+TOO_LONG = "too_long"
 
 # code -> (what happened, what to do). Student-facing wording: plain sentences, no
 # semicolons and no dashes.
@@ -45,6 +46,18 @@ REASONS = {
         "The file uploaded for this answer sheet is not a PDF or a photo, so it could not be opened.",
         "Please upload the answer sheet as one PDF, or as clear photos of every page.",
     ),
+    # 28 Nov 2026: 37 students had a copy skipped for length. Of three opened by
+    # hand, all three were published documents and not answers at all: a state
+    # board syllabus of 488 pages, 165 pages of coaching material, and merged
+    # CBSE sample question papers. The notice does NOT say so, because only 3 of
+    # 46 were checked and a long genuine answer sheet is possible, and this page
+    # goes out in the student's name. "Check the right file" is true either way.
+    TOO_LONG: (
+        "The file uploaded for this answer sheet runs to far more pages than an answer sheet does, "
+        "so we could not evaluate it.",
+        "Please make sure you have uploaded the right file, and upload only the pages of your own "
+        "answer sheet, as one PDF or as clear photos of every page.",
+    ),
 }
 
 # What goes in the portal's comment box. Short: the site has its own maximum and the vendor
@@ -55,6 +68,16 @@ COMMENTS = {
     PHOTO: "Not evaluated. The uploaded photo could not be opened. Please upload a clear PDF or clear photos.",
     GONE: "Not evaluated. The uploaded file is no longer available on the portal. Please upload it again.",
     WRONG_TYPE: "Not evaluated. The uploaded file is not a PDF or a photo. Please upload the answer sheet as a PDF.",
+    # The operator's own words, 28 Nov 2026: this case says the whole thing in the
+    # comment, as a short letter, rather than the one-line "Not evaluated" form the
+    # other codes use. fill_comment enters it with Playwright's fill(), so the blank
+    # lines are safe, and it refuses rather than truncates if the box has a maxlength.
+    TOO_LONG: ("Dear Student,\n\n"
+               "The file uploaded for this answer sheet runs to far more pages than an answer "
+               "sheet does, so we could not evaluate it.\n\n"
+               "Please make sure you have uploaded the right file, and upload only the pages of "
+               "your own answer sheet, as one PDF or as clear photos of every page.\n\n"
+               "Regards\nPW Team"),
 }
 
 TITLE = "This answer sheet could not be evaluated"
@@ -74,6 +97,12 @@ def reason_code(message: str) -> str:
         return PHOTO
     if "web page instead of the file" in text or "no longer downloadable" in text:
         return GONE
+    # Both wordings: integrated_workflow names the limit ("more than the 100 an
+    # answer sheet could run to"), skills_workflow does not. Before this existed
+    # an over-long file fell through to WRONG_TYPE and the student was told the
+    # file was not a PDF, which it was.
+    if "an answer sheet could run to" in text or "more pages than an answer sheet" in text:
+        return TOO_LONG
     return WRONG_TYPE
 
 
@@ -122,7 +151,6 @@ def notice_pdf(row, options, message: str) -> bytes:
         f"<p>{html.escape(todo)}</p>",
         f'<p class="g">{html.escape(SIGN_OFF)}<br>{html.escape(TEAM)}</p>',
         f'<p class="f">{html.escape(trace)}</p>',
-        f'<p class="f">{html.escape("What the file was: " + str(message or "").strip())}</p>',
     ])
     css = ("* {font-family: sans-serif; font-size: 12.5px; line-height: 1.55; color: #1a1a2e;}"
            "p {margin: 0 0 11px 0;}"
@@ -133,6 +161,8 @@ def notice_pdf(row, options, message: str) -> bytes:
     page = document.new_page(width=595, height=842)
     page.draw_rect(fitz.Rect(40, 40, 555, 802), color=(0.82, 0.82, 0.88), width=0.8)
     page.insert_htmlbox(fitz.Rect(62, 66, 533, 776), body, css=css, scale_low=0)
+    document.set_metadata({"title": TITLE, "author": TEAM, "subject": TITLE,
+                           "creator": TEAM, "producer": TEAM})
     data = document.tobytes(garbage=4, deflate=True, no_new_id=True)
     document.close()
     return data

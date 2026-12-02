@@ -304,6 +304,7 @@ def complete_step_rubric(package: ExamPackage, answer_key: bytes | None, answer_
                          google_token, task_id, filename="", usage_out=None, subject: str = "",
                          model=KEY_RUBRIC_MODEL, reader=None, cache_dir: Path | None = None,
                          flavor: str = "", category_rules: str = "",
+                         refused_out: list | None = None,
                          ) -> tuple[ExamPackage, list[str]]:
     """The whole step, failing open: the package comes back unchanged on any failure."""
     if not answer_key or not wanted_questions(package):
@@ -329,6 +330,16 @@ def complete_step_rubric(package: ExamPackage, answer_key: bytes | None, answer_
                   "steps are set by the grader", flush=True)
             return package, []
     accepted, refused = verify_key_rubric(sheet, package, per_mark=2 if flavor else 4)
+    # Hand the refusals back whole. The line below prints them cut off at 400 characters,
+    # and that print was their ONLY record: a question whose scheme was refused here gets
+    # no step marks on the sheet, and the reviewer had no way to learn why. Checked on 95
+    # CA copies, 27 Nov 2026: 169 questions ended with no step breakdown and 131 of them
+    # were invisible in the saved report. Reasons only, no behaviour change.
+    if refused_out is not None:
+        try:
+            refused_out.extend(refused)
+        except AttributeError:
+            pass
     if accepted and not path.exists():
         try:
             folder.mkdir(parents=True, exist_ok=True)

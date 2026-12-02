@@ -159,6 +159,32 @@ def grade_copy(batch: dict, name: str, sa_bytes: bytes, stage_callback=None, *,
     """
     if grade is None:
         from pipeline import grade_sheet as grade
+    # A printed or typed document is refused HERE, on the copy as it was downloaded,
+    # and not inside grade_sheet, because straightening comes first and can rasterise
+    # the upload: MEASURED 2026-11-30, a 20-page school register of 41,161 characters
+    # came out of normalize_orientation as 20 page images with no text layer at all,
+    # so the test there saw pictures, let it through, and the copy died in Mathpix.
+    # This is also ahead of the orientation probe, which is itself a paid call for a
+    # scanned upload. grade_sheet keeps the same test for a document that survives
+    # straightening and for every other caller.
+    from pipeline import _intake_of                      # noqa: PLC0415 - circular at import time
+    from typed_sheets import printed_document_reason     # noqa: PLC0415
+    if not _intake_of(batch["cfg"]).typed_submissions:
+        printed = printed_document_reason(sa_bytes, name)
+        if printed:
+            from strict_grading import StrictGradeError  # noqa: PLC0415
+            print(f"[paper-check] {name or 'sheet'}: refused before straightening, {printed}",
+                  flush=True)
+            raise StrictGradeError("NOT_AN_ANSWER_SHEET", printed)
+    # An upload that did not arrive whole is refused here too, and for the same reason:
+    # straightening rewrites the file, which hides the broken cross-reference table that
+    # is the evidence. Every category is covered, PW Skills included, because a truncated
+    # file is not a kind of submission.
+    import pdf_safety                                    # noqa: PLC0415
+    damaged = pdf_safety.damaged_upload_reason(sa_bytes, name)
+    if damaged:
+        from strict_grading import StrictGradeError      # noqa: PLC0415
+        raise StrictGradeError("DAMAGED_UPLOAD", damaged)
     usage: dict = {}
     oriented = (orienter or make_orienter)(batch["cfg"], usage)(sa_bytes, name)
     return grade(

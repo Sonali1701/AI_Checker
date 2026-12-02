@@ -255,6 +255,49 @@ def text_layer_pages(data: bytes, filename: str, pngs: list[bytes]) -> dict[int,
     return out
 
 
+def printed_document_reason(data: bytes, filename: str) -> str:
+    """Why this upload is a printed or typed document and not a handwritten answer
+    sheet, or "" when it is not one (or cannot be judged from the file alone).
+
+    Read off the PDF before any paid call: more than half its pages carry visible
+    printed text of their own (is_text_layer_page). Only VISIBLE text counts, so a
+    scanner app's invisible OCR layer over a photo of handwriting is not print
+    (_visible_chars), and a photographed page is never mistaken for one because its
+    photo covers the page. A scanned printed document has no text layer at all and is
+    left to the check after OCR, which reads what is on the pages.
+
+    MEASURED 2026-11-28 (ICSE Class 10 batch): 22 students uploaded the same 15-page
+    CBSE Science sample question paper. Mathpix answered "Internal error" on its page 6
+    every time, so every copy died in the reader and all 22 were skipped with nothing
+    posted, while the check after OCR refused 114 other wrong uploads the same day. On
+    the 53 uploads still stored from that run this reads 27 printed documents and no
+    handwritten sheet: the 18 genuine sheets carried 0 visible characters a page.
+    """
+    if not str(filename or "").lower().endswith(".pdf") or not data:
+        return ""
+    try:
+        import fitz
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001 - not a PDF the reader can open: Mathpix decides
+        return ""
+    try:
+        pages = list(doc)
+        printed = sum(1 for page in pages if is_text_layer_page(page))
+    except Exception:  # noqa: BLE001 - structure it cannot walk: the OCR path decides
+        return ""
+    finally:
+        doc.close()
+    if not pages or not printed or printed * 2 <= len(pages):
+        return ""
+    print(f"[typed] {filename or 'sheet'}: {printed} of {len(pages)} page(s) carry printed "
+          "text, so this upload is a document and not a handwritten answer sheet",
+          flush=True)
+    # The same sentence the check after OCR gives a typed or printed upload, so a
+    # student reads one wording whichever check caught it.
+    return ("This upload is a typed or printed document, not a handwritten answer sheet. "
+            "Upload the student's handwritten answer sheet for this test. No marks were given.")
+
+
 def submission_links(ocr_pages) -> list[str]:
     """The links a submission names, as written (URLs first, then labelled lines)."""
     urls: list[str] = []

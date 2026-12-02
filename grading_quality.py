@@ -273,8 +273,48 @@ def swap_crossed_regions(report, cited, known=None) -> list[tuple[str, str]]:
     return [(x, y) for x, y, _ in moves]
 
 
+def record_missing_step_detail(report) -> list[str]:
+    """Note every multi-mark descriptive answer that carries no step breakdown.
+
+    QuestionMark.criteria is declared REQUIRED above one mark, because the criteria ARE
+    the per-step ticks: `mark_style="per_step"` walks them and draws a tick and the marks
+    beside each step. A question that comes back with none gets one total and nothing
+    else, and the SME reads that as an answer nobody checked step by step.
+
+    Nothing recorded this until 27 Nov 2026. MEASURED over 95 CA copies: 169 of 922
+    descriptive questions worth more than a mark had no criteria (18%), and a further 110
+    had a single criterion, so roughly 30% could not show step marks. All 169 had no
+    key-derived rubric either, and only 38 of them appeared in rubric_unfixed_qids, so
+    131 reached the reviewer with nothing to explain the gap. Two CA SMEs failed a copy
+    each over it, in the same words: "In descriptive part step marks are not mentioned in
+    all questions." (CA sheet rows 17 and 20, 25 Nov 2026.)
+
+    Recording only. The marks and the rendered sheet are untouched, and it never raises:
+    the point is that the next run can be counted instead of guessed at.
+    """
+    missing = []
+    for q in getattr(report, "questions", None) or []:
+        try:
+            if getattr(q, "objective", False) or float(getattr(q, "max_score", 0) or 0) <= 1:
+                continue
+            if not (getattr(q, "criteria", None) or []):
+                missing.append(str(q.qid))
+        except (TypeError, ValueError):
+            continue
+    try:
+        report.step_detail_missing = missing
+    except (AttributeError, ValueError):
+        pass
+    if missing:
+        print(f"[steps] {len(missing)} descriptive answer(s) worth over a mark carry no step "
+              f"breakdown, so they show a total only: {', '.join(missing[:12])}"
+              + (" ..." if len(missing) > 12 else ""), flush=True)
+    return missing
+
+
 def prepare_evidence(report, ocr_pages):
     """Repair only from a unique student quote inside this answer's own region."""
+    record_missing_step_detail(report)
     propose_answer_regions(report, ocr_pages)
     all_lines = [line for page in ocr_pages or [] for line in page.lines]
     by_id = {line.line_id: line for line in all_lines}

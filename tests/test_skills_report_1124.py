@@ -95,9 +95,9 @@ def test_the_excel_file_holds_summary_copies_and_links(run_folder):
     assert summary["Needs a person"] == 3 and summary["Work behind a link the checker could not open"] == 1
     copies = list(book["Copies"].iter_rows(values_only=True))
     assert len(copies) == 10 and copies[0][0] == "Learner"
-    assert book["Copies"].cell(row=2, column=14).hyperlink.target == "https://cdn.pwskills.com/assignment/A.pdf"
+    assert book["Copies"].cell(row=2, column=15).hyperlink.target == "https://cdn.pwskills.com/assignment/A.pdf"
     links = list(book["Links"].iter_rows(values_only=True))
-    assert [row[3] for row in links[1:]] == [SHEET, ELSEWHERE]
+    assert [row[4] for row in links[1:]] == [SHEET, ELSEWHERE]
 
 
 def test_a_finished_run_leaves_its_report_next_to_it(tmp_path):

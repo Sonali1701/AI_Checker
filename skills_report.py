@@ -117,6 +117,8 @@ def build(run, folder) -> dict:
     """Everything the page and the Excel file show about one run."""
     folder = Path(folder)
     rows, link_rows = [], []
+    titles = {course["id"]: course.get("title", "") for course in (run.get("courses") or [run.get("course") or {}])
+              if course.get("id")}
     for copy in run["copies"]:
         target = folder / "copies" / copy["id"]
         links = links_of(target / "submission.pdf")
@@ -124,11 +126,13 @@ def build(run, folder) -> dict:
         statuses = [(url, link_status(url, copy)) for url in links]
         for url, status in statuses:
             link_rows.append({"student": copy.get("student") or "", "email": copy.get("email") or "",
+                              "batch": copy.get("batch") or titles.get(copy.get("course_id", ""), ""),
                               "assignment": copy.get("assignment") or "", "url": url, "status": status})
         shown = copy.get("posted_marks") if copy.get("stage") in ("posted", "already_evaluated") else copy.get("marks")
         rows.append({
             "student": copy.get("student") or "", "email": copy.get("email") or "", "phone": copy.get("phone") or "",
             "assignment": copy.get("assignment") or "", "submitted_at": copy.get("submitted_at") or "",
+            "batch": copy.get("batch") or titles.get(copy.get("course_id", ""), ""),
             "submission": submission_link(copy), "status": STAGES.get(copy.get("stage"), copy.get("stage") or ""),
             "marks": shown, "out_of": copy.get("out_of"),
             "reason": reason_group(copy), "note": " ".join(str(copy.get("note") or "").split()),
@@ -143,8 +147,17 @@ def build(run, folder) -> dict:
                           "Not reached yet" if s == "Not reached yet" else "Not opened"
                           for row in link_rows for s in [row["status"]])
     options = run.get("options") or {}
+    by_batch: dict[str, Counter] = {}
+    for copy, row in zip(run["copies"], rows):
+        by_batch.setdefault(row["batch"] or "-", Counter())[copy.get("stage")] += 1
     return {
         "batch": (run.get("course") or {}).get("title", ""),
+        "cohort": run.get("cohort", ""),
+        "batches": [{"batch": name, "copies": sum(count.values()), "posted": count.get("posted", 0),
+                     "waiting_for_you": count.get("ready", 0), "needs_a_person": count.get("held", 0),
+                     "in_progress": sum(count.get(stage, 0) for stage in IN_PROGRESS)}
+                    for name, count in by_batch.items()],
+        "batches_in_run": len(titles),
         "status": run.get("status", ""), "error": run.get("error", ""),
         "started": run.get("created_at"), "updated": run.get("updated_at"),
         "options": {"assignments": options.get("titles") or [], "learners": options.get("learners") or [],
@@ -189,6 +202,7 @@ def xlsx(report) -> bytes:
     lines = [
         ("PW Skills run report", ""),
         ("Batch", report["batch"]),
+        *([("Cohort", report["cohort"]), ("Batches in this run", report["batches_in_run"])] if report["cohort"] else []),
         ("Started", _when(report["started"])),
         ("Last change", _when(report["updated"])),
         ("Run status", report["status"] + (f": {report['error']}" if report["error"] else "")),
@@ -214,16 +228,20 @@ def xlsx(report) -> bytes:
         ("Not opened", report["links"]["Not opened"]),
         ("Not reached yet", report["links"]["Not reached yet"]),
     ]
+    if len(report["batches"]) > 1:
+        lines += [("", ""), ("By batch", "Copies / posted / waiting for you / needs a person / in progress"),
+                  *[(item["batch"], f"{item['copies']} / {item['posted']} / {item['waiting_for_you']} / "
+                                    f"{item['needs_a_person']} / {item['in_progress']}") for item in report["batches"]]]
     for label, value in lines:
         summary.append([label, value])
     summary["A1"].font = Font(bold=True, size=14)
     for row in summary.iter_rows(min_row=2):
-        if row[0].value in ("Copies in this run", "Not posted, by reason", "Links in submissions"):
+        if row[0].value in ("Copies in this run", "Not posted, by reason", "Links in submissions", "By batch"):
             row[0].font = row[1].font = bold
     summary.column_dimensions["A"].width, summary.column_dimensions["B"].width = 38, 70
 
     sheet = book.create_sheet("Copies")
-    columns = [("Learner", 22), ("Email", 28), ("Phone", 14), ("Assignment", 28), ("Submitted", 20),
+    columns = [("Learner", 22), ("Email", 28), ("Phone", 14), ("Batch", 34), ("Assignment", 28), ("Submitted", 20),
                ("Status", 22), ("Marks", 8), ("Out of", 8), ("Reason not posted", 34), ("Details", 60),
                ("To look at", 50), ("Links in the submission", 70), ("Linked files read", 34),
                ("Submission file", 50), ("Check attempts", 9)]
@@ -232,11 +250,11 @@ def xlsx(report) -> bytes:
         sheet.cell(row=1, column=index).font, sheet.cell(row=1, column=index).fill = bold, head_fill
         sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
     for row in report["rows"]:
-        sheet.append([row["student"], row["email"], row["phone"], row["assignment"], row["submitted_at"],
+        sheet.append([row["student"], row["email"], row["phone"], row["batch"], row["assignment"], row["submitted_at"],
                       row["status"], row["marks"], row["out_of"], row["reason"], row["note"], row["to_look_at"],
                       "\n".join(f"{url} - {status}" for url, status in row["links"]),
                       "\n".join(row["files_read"]), row["submission"], row["attempts"]])
-        link_cell = sheet.cell(row=sheet.max_row, column=14)
+        link_cell = sheet.cell(row=sheet.max_row, column=15)
         if row["submission"]:
             link_cell.hyperlink, link_cell.style = row["submission"], "Hyperlink"
         for cell in sheet[sheet.max_row]:
@@ -245,14 +263,14 @@ def xlsx(report) -> bytes:
     sheet.auto_filter.ref = sheet.dimensions
 
     links = book.create_sheet("Links")
-    link_columns = [("Learner", 22), ("Email", 28), ("Assignment", 28), ("Link", 70), ("What the checker did", 70)]
+    link_columns = [("Learner", 22), ("Email", 28), ("Batch", 34), ("Assignment", 28), ("Link", 70), ("What the checker did", 70)]
     links.append([name for name, _width in link_columns])
     for index, (_name, width) in enumerate(link_columns, 1):
         links.cell(row=1, column=index).font, links.cell(row=1, column=index).fill = bold, head_fill
         links.column_dimensions[links.cell(row=1, column=index).column_letter].width = width
     for row in report["link_rows"]:
-        links.append([row["student"], row["email"], row["assignment"], row["url"], row["status"]])
-        cell = links.cell(row=links.max_row, column=4)
+        links.append([row["student"], row["email"], row["batch"], row["assignment"], row["url"], row["status"]])
+        cell = links.cell(row=links.max_row, column=5)
         if row["url"].lower().startswith(("https://", "http://")):
             cell.hyperlink, cell.style = row["url"], "Hyperlink"
         for cell in links[links.max_row]:

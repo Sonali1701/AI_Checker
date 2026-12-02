@@ -22,8 +22,9 @@ def pdf(text="Q1. Do it. Total Marks: 100"):
     return document.tobytes()
 
 
-def row(sid, lesson="L1", email="a@b.com", status="submitted", file="assignment/x.pdf", out_of=100, title="SQL", received=None):
-    return {"courseId": "C1", "lessonId": {"_id": lesson, "title": title},
+def row(sid, lesson="L1", email="a@b.com", status="submitted", file="assignment/x.pdf", out_of=100, title="SQL", received=None,
+        course="C1"):
+    return {"courseId": course, "lessonId": {"_id": lesson, "title": title},
             "userId": {"firstName": "Vipul", "lastName": "Pandey", "email": email},
             "assignmentSubmission": {"_id": sid, "status": status, "submissionDate": "2026-11-04T08:51:00Z",
                                      "data": {"url": file}, "points": {"outOf": out_of, "received": received}}}
@@ -48,7 +49,8 @@ class FakePortal:
         self.requests.append((method, url, json))
         if "/filterAssignment" in url:
             rows = [r for r in self.rows
-                    if (not json.get("assignmentStatus") or r["assignmentSubmission"]["status"] == json["assignmentStatus"])
+                    if (not json.get("courseId") or r["courseId"] == json["courseId"])
+                    and (not json.get("assignmentStatus") or r["assignmentSubmission"]["status"] == json["assignmentStatus"])
                     and (not json.get("userEmail") or r["userId"]["email"] == json["userEmail"])
                     and (not json.get("userPhone") or r["userId"].get("primaryNumber") == json["userPhone"])]
             page, limit = int(url.split("page=")[1].split("&")[0]), int(url.split("limit=")[1])

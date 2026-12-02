@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PW Skills copies</title>
 <link rel="stylesheet" href="/styles.css"><style>
 body{background:var(--bg)} .wrap{max-width:1150px}
-input[type=search]{font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:#fff;color:var(--ink);width:100%}
+input[type=search],input[type=url]{font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:#fff;color:var(--ink);width:100%}
 input:focus-visible,button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 h3.sec{margin:18px 0 8px;font-size:.95rem;color:var(--brand-dark);display:flex;align-items:center;gap:8px}
 h3.sec:first-of-type{margin-top:6px} h3.sec .muted{margin:0;font-weight:500}
@@ -75,6 +75,17 @@ td.row-actions{white-space:nowrap} td.row-actions button{margin:0 6px 6px 0}
 .editor .counter.over{color:var(--bad);font-weight:700}
 .empty-row td{color:var(--muted);text-align:center;padding:18px}
 .toast.ok{background:#15602e} .toast.bad{background:#8f1d1a}
+.modes{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:10px}
+.mode{border:0;background:#fff;padding:8px 16px;font:inherit;font-weight:600;color:#4a4870;cursor:pointer}
+.mode.on{background:var(--brand);color:#fff}
+.sheetbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center} .sheetbar input{flex:1;min-width:260px}
+.upload{display:inline-flex;align-items:center;cursor:pointer;flex-direction:row}
+#cohortPick{margin-top:10px;max-width:360px} #cohortBatches{margin-top:10px}
+.toolbar .grow{flex:1}
+.cohort-row{display:flex;align-items:center;gap:12px;padding:9px 14px;font-size:.85rem;border-bottom:1px solid var(--line);flex-direction:row;font-weight:400;cursor:pointer}
+.cohort-row:last-child{border-bottom:0} .cohort-row .name{flex:1;min-width:0} .cohort-row .title{font-weight:600;display:block}
+.cohort-row.off{background:#fbfbfd;color:var(--muted);cursor:default}
+.tag.missing{background:#fdecea;color:#a12622} .tag.several{background:#fff1d6;color:#7a4300} .tag.found{background:#dcf3e3;color:#15602e}
 .report{margin-top:16px;border-top:1px solid var(--line);padding-top:6px}
 .report-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .report-head .primary-btn{width:auto}
@@ -98,19 +109,32 @@ td.row-actions{white-space:nowrap} td.row-actions button{margin:0 6px 6px 0}
 
 <section class="card" id="setupCard"><div class="step"><span class="n">2</span><span class="t">What to check</span></div>
 <h3 class="sec">Batch</h3>
+<div class="modes" role="tablist" aria-label="What to check"><button id="modeOne" class="mode on" type="button" role="tab" aria-selected="true">One batch</button>
+<button id="modeCohort" class="mode" type="button" role="tab" aria-selected="false">A cohort from a sheet</button></div>
+<div id="cohortPanel" class="hidden">
+<div class="sheetbar"><input id="cohortUrl" type="url" aria-label="Cohort sheet link" placeholder="Google Sheet link, shared as &quot;Anyone with the link can view&quot;">
+<button id="cohortLoad" class="primary-btn small" type="button">Load sheet</button>
+<label class="ghost-btn small upload">Upload Excel or CSV<input id="cohortFile" type="file" accept=".xlsx,.csv" hidden></label></div>
+<p class="info" id="cohortInfo">The sheet needs a Cohort column and a Batch Name column, written "Course name | Batch code".</p>
+<label id="cohortPick" class="hidden">Cohort<select id="cohortSelect"></select></label>
+<div id="cohortBatches" class="hidden"><div class="toolbar"><span id="cohortCount" class="muted"></span><span class="grow"></span>
+<button id="cohortAll" class="ghost-btn small" type="button">Tick all found</button><button id="cohortNone" class="ghost-btn small" type="button">Clear</button></div>
+<div id="cohortList" class="batch-list cohort-list"></div></div></div>
+<div id="oneBatch">
 <div id="pickedBatch" class="picked hidden"><div class="name"><span class="title" id="pickedTitle"></span><span class="code" id="pickedCode"></span></div>
 <button id="changeBatch" class="ghost-btn small" type="button">Change batch</button></div>
 <div id="batchFinder">
 <form id="searchForm" class="searchbar" autocomplete="off"><input id="courseSearch" type="search" aria-label="Search batches" placeholder="Batch code or name, for example Pro_ON_MSF_Sept26">
 <button class="primary-btn small" type="submit">Search</button></form>
 <p class="info" id="searchInfo">Type the batch code for an exact match. You can also paste "Course name | Batch code" from a sheet.</p>
-<div id="batchList" class="batch-list" role="listbox" aria-label="Batches found"></div></div>
+<div id="batchList" class="batch-list" role="listbox" aria-label="Batches found"></div></div></div>
 
-<h3 class="sec">Assignments <span class="muted" id="titleCount"></span></h3>
+<div id="assignmentsBox"><h3 class="sec">Assignments <span class="muted" id="titleCount"></span></h3>
 <div class="toolbar"><input id="titleFilter" type="search" aria-label="Filter assignments" placeholder="Filter assignments">
 <button id="titlesAll" class="ghost-btn small" type="button">Tick all shown</button><button id="titlesNone" class="ghost-btn small" type="button">Clear</button></div>
 <div id="titles" class="titles"><span class="empty">Choose a batch first.</span></div>
-<p class="info">Leave every box unticked to take all assignments of the batch.</p>
+<p class="info">Leave every box unticked to take all assignments of the batch.</p></div>
+<p class="info hidden" id="cohortAssignments">Every assignment of each ticked batch is taken.</p>
 
 <h3 class="sec">Learners</h3>
 <input id="learners" type="text" aria-label="Only these learners" placeholder="Leave empty for every learner, or type phone numbers or emails with commas between">

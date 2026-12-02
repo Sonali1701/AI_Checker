@@ -459,16 +459,21 @@ def test_no_host_in_reach_is_no_internet(monkeypatch):
     assert workflow.internet_is_down() is True
 
 
-def test_a_copy_too_long_for_an_answer_sheet_is_skipped_unread(tmp_path, monkeypatch):
+def test_a_copy_too_long_for_an_answer_sheet_is_rejected_unread(tmp_path, monkeypatch):
+    """Skipped silently until 28 Nov 2026, when 37 students ended a day with no result and
+    no idea why. Now the student's own file goes back with the message as the comment."""
     fixture = WorkflowFixture(tmp_path)
     monkeypatch.setattr(workflow, "MAX_COPY_PAGES", 0)
     saved = fixture.work(fixture.create())
-    assert [row["stage"] for row in saved["rows"]] == ["skipped"] * len(saved["rows"])
+    assert [row["stage"] for row in saved["rows"]] == ["rejection_submitted"] * len(saved["rows"])
     assert "1 pages" in saved["rows"][0]["note"] and "not read" in saved["rows"][0]["note"]
+    assert saved["rows"][0]["rejection_code"] == "FILE_TOO_LONG"
+    assert saved["rows"][0]["rejection_reason"].startswith("Dear Student,")
+    # Still never checked and never uploaded as a checked copy, so nothing is paid for.
     assert fixture.calls["grade", "copy0"] == 0 and fixture.calls["upload", "copy0"] == 0
 
 
-def test_a_long_copy_downloaded_before_a_restart_is_skipped_too(tmp_path, monkeypatch):
+def test_a_long_copy_downloaded_before_a_restart_is_caught_too(tmp_path, monkeypatch):
     fixture = WorkflowFixture(tmp_path)
     run = fixture.create()
     for row in run["rows"]:
@@ -477,7 +482,7 @@ def test_a_long_copy_downloaded_before_a_restart_is_skipped_too(tmp_path, monkey
     fixture.store.save(run)
     monkeypatch.setattr(workflow, "MAX_COPY_PAGES", 0)
     saved = fixture.work(run)
-    assert saved["rows"][0]["stage"] == "skipped"
+    assert saved["rows"][0]["stage"] == "rejection_submitted"
     assert fixture.calls["download", "copy0"] == 0 and fixture.calls["grade", "copy0"] == 0
 
 

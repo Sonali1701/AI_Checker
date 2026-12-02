@@ -48,6 +48,25 @@ by `tools/make_skills_guide.py`. Users need their @pw.live email on the proxy al
 app "AI Copy Checker" (control sheet, Whitelisted tab), the PW VPN, Chrome or Edge, and an
 admin-v2 account.
 
+## Cohorts from a sheet (build 176)
+
+`skills_cohorts.py`, asked for on 26 Nov 2026. A sheet maps each cohort to its batches: a
+"Cohort" column (DA, DS, FSD) and a "Batch Name" column written "Course name | Batch code" (the
+headings are found by name, else the first two columns are used). On the page, **A cohort from a
+sheet** takes the sheet as a Google Sheet link or an uploaded Excel/CSV file. A link is read by its
+export URL when shared "Anyone with the link can view"; otherwise the server answers 409 and the
+page offers **Connect Google and read**, a read-only Sheets token from Google's sign-in window
+(`spreadsheets.readonly`) sent with that one request in `X-Google-Sheets-Token` and passed to
+`integrated_workflow.download_connected_google_sheet` (Google's Sheets API only, never stored).
+Choosing a cohort finds each batch on the portal (`POST /api/skills/cohorts/resolve`, exact
+"Name | Code" match, or the same code under a slightly different course name); found batches are
+ticked, several matches are listed to pick from, and missing ones are shown and left out. One run
+then checks every ticked batch (`run["courses"]`, `run["cohort"]`; `courses_of(run)` reads older
+single-batch runs too): copies are fetched batch by batch in sheet order (`run["collecting"]`
+shows which), each copy keeps its `batch`, and posting uses the copy's own batch. Assignment
+filters are not offered for a cohort: every assignment is taken. The run report gains a Batch
+column and a by-batch table.
+
 ## The run report (build 174)
 
 `skills_report.py`, asked for on 24 Nov 2026 ("how many failed with reason, all the links").

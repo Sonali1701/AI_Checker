@@ -56,7 +56,7 @@ Your browser opens the tool's page by itself.</li>
 admin-v2.penpencil.co. Sign in there with the admin account. The window closes by itself and
 the page shows a green dot: <b>Signed in to the admin portal</b>.</p>
 
-<h2>2. Choose what to check</h2>
+<!--new page--><h2>2. Choose what to check</h2>
 <ol>
 <li><b>Batch:</b> type the batch code, for example <code>Pro_ON_MSF_Sept26</code>. When one batch
 matches exactly, it is chosen for you. You can also paste "Course name | Batch code" from a
@@ -69,6 +69,12 @@ learners. Leave it empty for everyone.</li>
 check at the same time.</li>
 <li>Read the summary line, then click <b>Fetch and check</b>.</li>
 </ol>
+<p><b>A whole cohort at once:</b> click <b>A cohort from a sheet</b> and paste the cohort sheet's link
+(or upload it as Excel or CSV). The sheet has a <b>Cohort</b> column and a <b>Batch Name</b> column
+("Course name | Batch code"). If the sheet is not shared by link, click <b>Connect Google and read</b>
+and choose your PW account. Choose the cohort: all its batches are found on the portal and ticked.
+Untick any you do not want, then click <b>Fetch and check</b>. One run checks every ticked batch, and
+its report shows each copy's batch.</p>
 <div class="box"><b>Post marks by itself</b> sends marks to learners with no one reading them first.
 Evaluate is final: the learner cannot submit again. Leave it off until you trust the marks.</div>
 

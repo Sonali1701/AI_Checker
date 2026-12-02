@@ -76,7 +76,12 @@ def test_the_page_tells_the_student_what_happened_and_what_to_upload_again():
     assert "protected by a password" in text and "with no password on it" in text
     assert devanagari(text) == 0                      # English only (operator, 23 Nov 2026)
     assert "23217614" in text and "copy1" in text     # the trace line for whoever opens it
-    assert PASSWORD_MESSAGE.split(": ")[1] in text    # what the file was, for the evaluator
+    # 20 Nov 2026 put our own refusal text on the page for the evaluator ("What the file
+    # was: ..."). Removed 28 Nov 2026 at the operator's request: the page goes to a student
+    # over the evaluation team's name, and a line quoting the checker's internal wording reads
+    # as machine output. The detail still reaches whoever works the run, in the portal comment
+    # and in the run report.
+    assert PASSWORD_MESSAGE.split(": ")[1] not in text
 
 
 def test_the_page_never_speaks_about_marks_or_the_answers():
@@ -104,7 +109,17 @@ def test_each_reason_has_a_page_a_short_comment_and_student_wording(code):
         assert ";" not in line and " - " not in line and "—" not in line and "–" not in line
         assert devanagari(line) == 0                  # English only (operator, 23 Nov 2026)
     comment = notice.COMMENTS[code]
-    assert 0 < len(comment) <= 200 and comment.endswith(".") and "Not evaluated" in comment
+    # Most codes use the one-line "Not evaluated ..." form. TOO_LONG carries the whole
+    # letter in the comment instead (operator, 28 Nov 2026), so it is longer and signs
+    # off rather than ending in a full stop. Both stay well inside the portal's box:
+    # the PW Skills API refuses past 500 characters, and fill_comment honours the
+    # site's own maxlength rather than truncating.
+    assert 0 < len(comment) <= 480
+    if code == notice.TOO_LONG:
+        assert comment.startswith("Dear Student,") and comment.rstrip().endswith("PW Team")
+        assert "upload only the pages of your own answer sheet" in comment
+    else:
+        assert comment.endswith(".") and "Not evaluated" in comment
 
 
 # ------------------------------------------------------------------ in a run

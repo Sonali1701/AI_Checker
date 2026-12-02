@@ -410,7 +410,16 @@ class TypedDocumentIsNotASmallPhoto(unittest.TestCase):
         # A scanner app's OCR layer over the photo does not make it a typed page.
         self.assertEqual(pipeline.largest_photo_edge(_photo_pdf(640, True), "scan.pdf"), 640)
 
-    def test_the_typed_upload_reaches_the_document_checks(self):
+    def test_the_typed_upload_is_refused_as_a_document_before_anything_is_paid_for(self):
+        """Krishna's syllabus is rejected as a printed document, which is what this
+        batch needed. Until 30 Nov 2026 it was only refused AFTER OCR, from the read
+        text, so a document the reader choked on was never refused at all: 22 students
+        uploaded the same CBSE sample question paper on 28 Nov 2026, Mathpix answered
+        "Internal error" on its page 6 every time, and all 22 were skipped in silence.
+        The typed-page test that decides it needs no reading, so it runs first.
+        """
+        from strict_grading import StrictGradeError  # noqa: PLC0415
+
         class Reached(Exception):
             pass
 
@@ -418,12 +427,18 @@ class TypedDocumentIsNotASmallPhoto(unittest.TestCase):
             raise Reached()
 
         with patch.object(pipeline, "grade_prepared", stop):
-            with self.assertRaises(Reached):
+            with self.assertRaises(StrictGradeError) as refused:
                 pipeline.grade_sheet(qp_pngs=[], sa_bytes=_text_pdf(), filename="Krishna.pdf",
                                      ak_pngs=None, ak_text=None, marks_scheme=None, cfg=None)
-            # A small photo is checked and flagged too, not held (user, 29 Oct 2026).
+            self.assertEqual(refused.exception.code, "NOT_AN_ANSWER_SHEET")
+            self.assertIn("printed document", str(refused.exception))
+            # A small photo is checked and flagged too, not held (user, 29 Oct 2026),
+            # and a photographed sheet is never mistaken for a printed one.
             with self.assertRaises(Reached):
                 pipeline.grade_sheet(qp_pngs=[], sa_bytes=_photo_pdf(640), filename="photo.pdf",
+                                     ak_pngs=None, ak_text=None, marks_scheme=None, cfg=None)
+            with self.assertRaises(Reached):
+                pipeline.grade_sheet(qp_pngs=[], sa_bytes=_photo_pdf(640, True), filename="scan.pdf",
                                      ak_pngs=None, ak_text=None, marks_scheme=None, cfg=None)
 
 

@@ -7,7 +7,8 @@ REPORTED 2026-08-27, mid-batch:
     {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},...}}
 
 529 is Anthropic's "overloaded_error": the upstream model is at capacity. It was not in
-_RETRY_STATUSES, so the sheet failed outright — throwing away every OCR page already
+the retry set (_CAPACITY_STATUSES, named _RETRY_STATUSES before kit 2026-11-27), so the
+sheet failed outright — throwing away every OCR page already
 paid for and the minutes already spent — over a condition that clears by itself.
 
 Four faults behind one error message:
@@ -34,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import requests
 
 import pw_access as pw
+import pw_proxy_setup  # noqa: F401  (switches the capacity retries on)
 
 FAILS = []
 
@@ -52,14 +54,13 @@ class Resp:
 
 
 print("== 529 is retried ==")
-check("529 is in the retry set", 529 in pw._RETRY_STATUSES)
 check("and is treated as a capacity problem", 529 in pw._CAPACITY_STATUSES)
 check("429 still is too", 429 in pw._CAPACITY_STATUSES)
 for code in (500, 502, 503, 504):
-    check(f"{code} is not replayed after ambiguous dispatch", code not in pw._RETRY_STATUSES)
-check("a refusal still fails fast", 403 not in pw._RETRY_STATUSES)
-check("a bad request still fails fast", 400 not in pw._RETRY_STATUSES)
-check("so does an auth failure", 401 not in pw._RETRY_STATUSES)
+    check(f"{code} is not replayed after ambiguous dispatch", code not in pw._CAPACITY_STATUSES)
+check("a refusal still fails fast", 403 not in pw._CAPACITY_STATUSES)
+check("a bad request still fails fast", 400 not in pw._CAPACITY_STATUSES)
+check("so does an auth failure", 401 not in pw._CAPACITY_STATUSES)
 
 print("\n== an overload gets more patience than a bad hop ==")
 check("more than three attempts", pw._RETRY_ATTEMPTS >= 4, pw._RETRY_ATTEMPTS)
@@ -111,7 +112,7 @@ try:
     pw._post_once = lambda *a, **k: (calls.__setitem__("n", calls["n"] + 1), Resp(529))[1]
     r = pw._post("/api/claude", "tok", {}, 5)
     check("a persistent overload gives up eventually",
-          calls["n"] == pw._RETRY_ATTEMPTS, calls["n"])
+          calls["n"] == int(pw.CAPACITY_RETRIES) + 1, calls["n"])
     check("and returns the last response rather than hanging", r.status_code == 529)
 
     calls["n"] = 0
@@ -150,8 +151,10 @@ def message_for(code):
 
 msg = message_for(529)
 check("the overload message says the model is busy", "is busy right now" in msg, msg)
-check("it says the copy itself is fine", "Nothing is wrong with this copy" in msg, msg)
-check("it says what to do", "re-run it in a few minutes" in msg, msg)
+# Kit 2026-11-27 owns this wording ("the input" where we said "this copy"); what
+# must survive is the substance: not your fault, and here is what to do.
+check("it says the copy itself is fine", "Nothing is wrong with the input" in msg, msg)
+check("it says what to do", "try again in a few minutes" in msg, msg)
 check("no raw JSON is shown", "{" not in msg, msg)
 check("429 gets its own wording", "rate limiting us" in message_for(429), message_for(429))
 check("other errors keep their detail for diagnosis",

@@ -177,12 +177,167 @@
     drawStart();
   }
 
+  // A cohort from a sheet (skills_cohorts.py): every batch of the cohort ticked, one run for all.
+  let mode = "one", cohorts = [], cohortRows = [], cohortTicked = new Set(), cohortName = "";
+  function setMode(next) {
+    mode = next;
+    for (const [id, on] of [["modeOne", mode === "one"], ["modeCohort", mode === "cohort"]]) {
+      byId(id).classList.toggle("on", on); byId(id).setAttribute("aria-selected", String(on));
+    }
+    byId("oneBatch").classList.toggle("hidden", mode !== "one");
+    byId("cohortPanel").classList.toggle("hidden", mode !== "cohort");
+    byId("assignmentsBox").classList.toggle("hidden", mode !== "one");
+    byId("cohortAssignments").classList.toggle("hidden", mode !== "cohort");
+    try { localStorage.setItem("skillsMode", mode); } catch {}
+    drawStart();
+  }
+  // A sheet not shared by link is read with the person's own Google account: a read-only
+  // Sheets token from Google's sign-in window, sent with this one request and kept in memory.
+  const SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly";
+  let googleClientId = "", googleToken = "", googleTokenUntil = 0;
+  function connectGoogle() {
+    return new Promise((resolve, reject) => {
+      if (googleToken && Date.now() < googleTokenUntil) { resolve(googleToken); return; }
+      if (!googleClientId || !window.google?.accounts?.oauth2) {
+        reject(new Error("Google sign-in is not available on this page. Upload the sheet as Excel or CSV instead.")); return;
+      }
+      const client = google.accounts.oauth2.initTokenClient({client_id: googleClientId, scope: SHEETS_SCOPE,
+        callback: response => {
+          if (response.error || !response.access_token) { reject(new Error("Google did not give access to the sheet. Upload it as Excel or CSV instead.")); return; }
+          googleToken = response.access_token;
+          googleTokenUntil = Date.now() + Math.max(60, Number(response.expires_in || 3600) - 60) * 1000;
+          resolve(googleToken);
+        },
+        error_callback: () => reject(new Error("The Google window was closed. Try again, or upload the sheet as Excel or CSV."))});
+      client.requestAccessToken({prompt: ""});
+    });
+  }
+  async function readSheetLink(url, token) {
+    const headers = {Authorization: `Bearer ${window.WorkflowAuth.getToken()}`, "Content-Type": "application/json"};
+    if (token) headers["X-Google-Sheets-Token"] = token;
+    const response = await fetch("/api/skills/cohort-sheet", {method: "POST", headers, body: JSON.stringify({url})});
+    let body = {}; try { body = await response.json(); } catch {}
+    if (response.status === 401) window.WorkflowAuth.invalidate(body.detail || "Sign in again.");
+    if (!response.ok) {
+      const error = new Error(typeof body.detail === "string" && body.detail ? body.detail : "The sheet could not be read.");
+      error.needsGoogle = response.status === 409;
+      throw error;
+    }
+    return body;
+  }
+  async function loadCohortSheet(file) {
+    const info = byId("cohortInfo");
+    info.className = "info"; info.textContent = "Reading the sheet…";
+    let result;
+    if (file) {
+      const form = new FormData(); form.append("file", file);
+      const response = await fetch("/api/skills/cohort-sheet", {method: "POST", body: form,
+        headers: {Authorization: `Bearer ${window.WorkflowAuth.getToken()}`}});
+      if (!response.ok) { let detail = ""; try { detail = (await response.json()).detail; } catch {} throw new Error(detail || "The sheet could not be read."); }
+      result = await response.json();
+    } else {
+      const url = byId("cohortUrl").value.trim();
+      if (!url) throw new Error("Paste the cohort sheet's link, or upload the file.");
+      try { localStorage.setItem("skillsCohortSheet", url); } catch {}
+      try {
+        result = await readSheetLink(url, googleToken && Date.now() < googleTokenUntil ? googleToken : "");
+      } catch (error) {
+        if (!error.needsGoogle) throw error;
+        info.className = "info bad";
+        info.replaceChildren(`${error.message} `, el("button", {type: "button", className: "primary-btn small", textContent: "Connect Google and read",
+          onclick: guarded(async () => {
+            const token = await connectGoogle();
+            info.className = "info"; info.textContent = "Reading the sheet with your Google account…";
+            applyCohorts(await readSheetLink(url, token));
+          })}));
+        return;
+      }
+    }
+    applyCohorts(result);
+  }
+  function applyCohorts(result) {
+    const info = byId("cohortInfo");
+    cohorts = result.cohorts;
+    info.className = "info good";
+    info.textContent = `${cohorts.length} cohort${cohorts.length === 1 ? "" : "s"} in the sheet: ${cohorts.map(c => `${c.name} (${c.batches.length})`).join(", ")}.`;
+    byId("cohortSelect").replaceChildren(el("option", {value: "", textContent: "Choose a cohort"}),
+      ...cohorts.map(c => el("option", {value: c.name, textContent: `${c.name}: ${c.batches.length} batch${c.batches.length === 1 ? "" : "es"}`})));
+    byId("cohortPick").classList.remove("hidden");
+    cohortRows = []; cohortTicked = new Set(); cohortName = "";
+    byId("cohortBatches").classList.add("hidden");
+    drawStart();
+  }
+  async function chooseCohort() {
+    const name = byId("cohortSelect").value, cohort = cohorts.find(c => c.name === name);
+    cohortName = name; cohortRows = []; cohortTicked = new Set();
+    if (!cohort) { byId("cohortBatches").classList.add("hidden"); drawStart(); return; }
+    byId("cohortBatches").classList.remove("hidden");
+    byId("cohortCount").textContent = `Finding the ${cohort.batches.length} batches on the portal…`;
+    byId("cohortList").replaceChildren();
+    const result = await api("/cohorts/resolve", {method: "POST", body: JSON.stringify({names: cohort.batches})});
+    if (cohortName !== name) return;
+    cohortRows = result.batches;
+    cohortRows.forEach(row => { if (row.status === "found") cohortTicked.add(row.matches[0].id); });
+    drawCohort();
+  }
+  function cohortCourses() {
+    const courses = [];
+    cohortRows.forEach(row => row.matches.forEach(match => {
+      if (cohortTicked.has(match.id) && !courses.some(c => c.id === match.id))
+        courses.push({id: match.id, title: match.batch ? `${match.title} | ${match.batch}` : match.title});
+    }));
+    return courses;
+  }
+  function drawCohort() {
+    const items = [];
+    cohortRows.forEach(row => {
+      if (!row.matches.length) {
+        items.push(el("div", {className: "cohort-row off"}, el("input", {type: "checkbox", disabled: true}),
+          el("span", {className: "name"}, el("span", {className: "title", textContent: row.name})),
+          el("span", {className: "tag missing", textContent: row.status === "error" ? "Could not search" : "Not found on the portal",
+                      title: row.detail || "No batch on the portal has exactly this name"})));
+        return;
+      }
+      row.matches.forEach(match => {
+        const box = el("input", {type: "checkbox", checked: cohortTicked.has(match.id), onchange: () => {
+          if (box.checked) cohortTicked.add(match.id); else cohortTicked.delete(match.id);
+          drawCohortCount(); drawStart();
+        }});
+        items.push(el("label", {className: "cohort-row"}, box,
+          el("span", {className: "name"}, el("span", {className: "title", textContent: match.title}),
+             match.batch ? el("span", {className: "code", textContent: match.batch}) : null),
+          row.status === "several" ? el("span", {className: "tag several", textContent: `${row.matches.length} on the portal: pick one`})
+                                   : el("span", {className: "tag found", textContent: "Found"})));
+      });
+    });
+    byId("cohortList").replaceChildren(...items);
+    drawCohortCount(); drawStart();
+  }
+  function drawCohortCount() {
+    const missing = cohortRows.filter(row => !row.matches.length).length;
+    byId("cohortCount").textContent = `${cohortCourses().length} of ${cohortRows.length} batches ticked` +
+      (missing ? ` · ${missing} not found on the portal` : "");
+  }
+
   // Start.
   function drawStart() {
     const learners = learnerList(), bad = learners.filter(item => !LEARNER.test(item));
     const chosen = tickedTitles().length, most = Number(byId("mostCopies").value) || 0, auto = byId("autoPost").checked;
     byId("autoWarn").classList.toggle("hidden", !auto);
     const summary = byId("startSummary");
+    if (mode === "cohort") {
+      const batches = cohortCourses().length, ok = signedIn && batches && !bad.length;
+      if (!signedIn) summary.textContent = "Sign in to the admin portal to start.";
+      else if (!batches) summary.textContent = cohortRows.length ? "Tick at least one batch to start." : "Load the cohort sheet and choose a cohort to start.";
+      else if (bad.length) summary.textContent = `Fix the learner entry: ${bad.join(", ")} is not a 10-digit phone number or an email.`;
+      else summary.replaceChildren("Checks the not-evaluated copies of ", el("b", {textContent: `${batches} batch${batches === 1 ? "" : "es"} in cohort ${cohortName}`}),
+        " · every assignment",
+        ` · ${learners.length ? `${learners.length} learner${learners.length > 1 ? "s" : ""}` : "every learner"}`,
+        ` · ${most ? `up to ${most} copies in all` : "all copies"}`,
+        ` · marks ${auto ? "post by themselves" : "wait for you to approve"}.`);
+      byId("start").disabled = !ok;
+      return;
+    }
     let ready = signedIn && picked && !bad.length;
     if (!signedIn) summary.textContent = "Sign in to the admin portal to start.";
     else if (!picked) summary.textContent = "Choose a batch to start.";
@@ -195,14 +350,15 @@
     byId("start").disabled = !ready;
   }
   async function start() {
-    if (!picked) { toast("Choose a batch.", "bad"); return; }
+    const cohort = mode === "cohort", courses = cohort ? cohortCourses() : [];
+    if (cohort ? !courses.length : !picked) { toast(cohort ? "Tick at least one batch." : "Choose a batch.", "bad"); return; }
     const auto = byId("autoPost").checked;
     if (auto && !confirm("Marks will go to learners with no one reading them first, and Evaluate cannot be undone by the learner. Go ahead?")) return;
     byId("start").disabled = true;
     try {
-      const run = await api("/runs", {method: "POST", body: JSON.stringify({
-        course: {id: picked.id, title: picked.batch ? `${picked.title} | ${picked.batch}` : picked.title},
-        titles: tickedTitles(), learners: byId("learners").value,
+      const which = cohort ? {courses, cohort: cohortName, titles: []}
+        : {course: {id: picked.id, title: picked.batch ? `${picked.title} | ${picked.batch}` : picked.title}, titles: tickedTitles()};
+      const run = await api("/runs", {method: "POST", body: JSON.stringify({...which, learners: byId("learners").value,
         most_copies: Number(byId("mostCopies").value) || 0, copies_at_once: Number(byId("copiesAtOnce").value) || 3, auto_post: auto})});
       toast("Started. Copies are being fetched from the portal.", "ok");
       await openRun(run.id);
@@ -255,9 +411,11 @@
     byId("runTitle").textContent = run.course.title;
     byId("runPill").className = `pill ${run.status}`;
     byId("runPill").textContent = RUNS[run.status] || run.status;
-    byId("runStatus").textContent = [run.error, run.skipped_elsewhere ? `${run.skipped_elsewhere} copies left out because another run has them.` : ""].filter(Boolean).join(" ");
+    byId("runStatus").textContent = [run.collecting ? `${run.collecting}.` : "", run.error,
+      run.skipped_elsewhere ? `${run.skipped_elsewhere} copies left out because another run has them.` : ""].filter(Boolean).join(" ");
     const options = run.options || {};
     byId("runMeta").textContent = [`Started ${when(run.created_at)}`,
+      (run.courses || []).length > 1 ? `${run.courses.length} batches` : "",
       (options.learners || []).length ? `learners ${options.learners.join(", ")}` : "",
       options.auto_post ? "posts by itself" : "waits for approval"].filter(Boolean).join(" · ");
     byId("tiles").replaceChildren(...TILES.map(([key, label, test]) => {
@@ -330,7 +488,8 @@
     return el("tr", {}, el("td", {}, box),
       el("td", {className: "learner"}, el("div", {className: "nm", textContent: copy.student || "(no name)"}),
          el("div", {className: "note", textContent: [copy.email, copy.phone].filter(Boolean).join(" · ")})),
-      el("td", {textContent: copy.assignment}),
+      el("td", {}, el("div", {textContent: copy.assignment}),
+         (currentRun.courses || []).length > 1 && copy.batch ? el("div", {className: "note", textContent: copy.batch}) : null),
       el("td", {className: "marks-big", textContent: shown == null ? "–" : `${shown} / ${copy.out_of}`}), status, actions);
   }
   function drawRun() {
@@ -398,8 +557,21 @@
   byId("downloadReport").onclick = guarded(downloadReport);
   byId("resume").onclick = guarded(async () => { await act("resume"); toast("Resumed: new and unfinished copies are being fetched.", "ok"); });
   try { byId("courseSearch").value = localStorage.getItem("skillsBatchSearch") || ""; } catch {}
+  byId("modeOne").onclick = () => setMode("one");
+  byId("modeCohort").onclick = () => setMode("cohort");
+  byId("cohortLoad").onclick = guarded(() => loadCohortSheet(null));
+  byId("cohortUrl").onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); guarded(() => loadCohortSheet(null))(); } };
+  byId("cohortFile").onchange = guarded(async () => { const file = byId("cohortFile").files[0]; byId("cohortFile").value = ""; if (file) await loadCohortSheet(file); });
+  byId("cohortSelect").onchange = guarded(chooseCohort);
+  byId("cohortAll").onclick = () => { cohortRows.forEach(row => { if (row.status === "found") cohortTicked.add(row.matches[0].id); }); drawCohort(); };
+  byId("cohortNone").onclick = () => { cohortTicked = new Set(); drawCohort(); };
+  try {
+    byId("cohortUrl").value = localStorage.getItem("skillsCohortSheet") || "";
+    if (localStorage.getItem("skillsMode") === "cohort") setMode("cohort");
+  } catch {}
   // The PW Skills tool (PWSkillsChecker.exe) has no copy workflow to link to.
   fetch("/api/config").then(response => response.json()).then(config => {
+    googleClientId = config.google_client_id || "";
     if (config.app_mode === "skills") byId("workflowLink").classList.add("hidden");
   }).catch(() => {});
   setInterval(() => { if (window.WorkflowAuth.getToken()) guarded(pollSignIn)(); }, 4000);

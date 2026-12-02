@@ -67,7 +67,8 @@ _UNREAD_PAGES = contextvars.ContextVar("render_unread_pages", default=None)
 _STRIP_CANVAS = contextvars.ContextVar("render_strip_canvas", default=None)
 
 
-def _record_draw(qid, role, page, bbox, *, line=None, criteria=(), score=None, numeral_bbox=None):
+def _record_draw(qid, role, page, bbox, *, line=None, criteria=(), score=None, numeral_bbox=None,
+                 kind=None):
     report = _RENDER_REPORT.get()
     if report is None or not report.evidence_contract:
         return
@@ -77,13 +78,19 @@ def _record_draw(qid, role, page, bbox, *, line=None, criteria=(), score=None, n
     covers = list(criteria)
     if line and line.get('_location_source') in {'block_end', 'unplaced_steps'}:
         criteria = ()
-    report.render_manifest.append({
+    row = {
         "qid": qid, "role": role, "page": page, "bbox": list(bbox),
         "line_id": line["lid"] if line else "", "criteria": list(criteria),
         "score": score,
         "numeral_bbox": list(numeral_bbox) if numeral_bbox else None,
         "anchor_bbox": [line[k] for k in ("x0", "y0", "x1", "y1")] if line else None,
-    })
+    }
+    # Which glyph was actually drawn. This path left it unset, and that is precisely why
+    # 25% of CA step marks could be ticks on part-marked work without anyone noticing:
+    # 1,994 of 2,260 recorded step rows carried no kind at all, so no check could ask.
+    if kind is not None:
+        row["kind"] = kind
+    report.render_manifest.append(row)
     if covers and not criteria:
         report.render_manifest[-1]["covers_criteria"] = covers
     if line:
@@ -947,6 +954,48 @@ def _draw_tick(page: fitz.Page, x: float, y: float, size: float = 26,
     _tapered_stroke(page, [p1, p2, p3], w_max, w_tip, seed=seed, width_at=width_at)
 
 
+def _draw_half_tick(page: fitz.Page, x: float, y: float, size: float = 26,
+                    seed: str = "") -> None:
+    """The examiner's half tick: a normal tick with one short bar struck through it.
+
+    A point that earned SOME of its marks is not a point the student got right, and
+    until 1 Dec 2026 both were drawn with the same clean tick, because the verdict was
+    `("tick", awarded) if awarded > 0 else ("cross", None)` — any award at all, however
+    small, produced a tick.
+
+    MEASURED over 91 CA copies: of 2,172 step marks, 1,062 were full credit, 576 were
+    zero, and 534 (25%) were PARTIAL credit drawn as a clean tick. Inside those partial
+    ticks sat 64 criteria that scored nothing and were marked not met, worth 43.25 marks,
+    with no cross anywhere on the page — because criteria whose points end on one written
+    row are merged and the merged group is ticked if the sum is positive.
+
+    That is what the CA faculty kept reporting, in their words:
+        "So many items and figures are incorrect in balance sheet on page 5 which are
+         not marked as incorrect"                                  (sheet row 2)
+        "answers are not matching but still marks are given"       (sheet row 18)
+        "ques 1a is not checked properly over marks given"         (sheet row 13)
+
+    The bar is struck through the flick rather than drawn as a separate glyph, so the
+    mark still reads as one hand movement and the copy keeps the handwritten look the
+    user asked to keep. The circled marks beside it already say how much was earned.
+    """
+    _draw_tick(page, x, y, size=size, seed=seed)
+    # The bar crosses the flick square-on and runs well past it on both sides. A short
+    # bar at the flick's own angle just reads as a thicker tick, which is the one thing
+    # this must not look like: a reviewer has to tell it from a full tick at a glance.
+    lean = 0.90 + _wobble(seed, 21, amp=0.08)
+    mid_x = x + size * 0.74 * lean
+    mid_y = y - size * 0.62 * lean
+    reach = size * 0.52 * (0.92 + _wobble(seed, 22, amp=0.10))
+    width = max(1.4, size * 0.13) * (1.0 + _wobble(seed, 23, amp=0.14))
+    # The flick runs up-right at roughly 45 degrees, so square to it is down-right.
+    shape = page.new_shape()
+    shape.draw_line(fitz.Point(mid_x - reach * 0.40, mid_y - reach * 0.62),
+                    fitz.Point(mid_x + reach * 0.40, mid_y + reach * 0.62))
+    shape.finish(color=RED, width=width, lineCap=1, lineJoin=1)
+    shape.commit()
+
+
 def _draw_cross(page: fitz.Page, x: float, y: float, size: float = 10,
                 seed: str = "") -> None:
     """Hand-drawn red cross centred at (x, y) with tapered strokes."""
@@ -1797,6 +1846,22 @@ def _draw_sheet_verdict(doc, qid, line, verdict, *, criteria=(), role='verdict',
                 continue
             if wrong:
                 _draw_cross(page, x + pen + cross / 2, cy, size=cross, seed=qid + str(criteria))
+            elif verdict == 'partial' and ca_paper:
+                # CA ONLY. A step that kept part of its marks is not a step the student
+                # got right, and this rung used to give it the same clean tick as full
+                # credit ("positive partial credit uses the same single tick as full
+                # credit"). The 17 Oct 2026 rule above only crosses a partial step whose
+                # evidence NAMES a wrong figure, so every other one still read as
+                # accepted. MEASURED over 91 CA copies: 534 of 2,172 step marks (25%)
+                # were partial credit ticked as correct, 64 of them hiding a criterion
+                # that scored nothing. The CA faculty said so three times: "items and
+                # figures are incorrect ... not marked as incorrect" (row 2), "answers
+                # are not matching but still marks are given" (row 18), "not checked
+                # properly over marks given" (row 13).
+                # Other categories keep one tick for any positive award, as their own
+                # reviewers asked, which is why this is gated on the CA paper flag.
+                _draw_half_tick(page, x + pen, cy + .6 * tick, size=tick,
+                                seed=qid + str(criteria))
             else:
                 # Positive partial credit uses the same single tick as full credit.
                 # The circled award and deduction reason explain the lost marks.
@@ -2006,34 +2071,57 @@ def _draw_strip_entry(page: fitz.Page, qid: str, awarded: float,
         reason = _sanitize_for_pdf((remark or "").strip()) if not full else ""
         # Put the fraction in the short heading. The arithmetic can wrap at
         # spaces between terms without splitting a denominator onto another line.
-        parts = ([head] if show_score else [_label(qid)] if label_only else []) + ([reason] if reason else [])
+        heads = ([head] if show_score else [_label(qid)] if label_only else [])
+        tail = [reason] if reason else []
         if note:
             # A page note (an extra attempt, a page no question was matched to): its
             # own words, no score and no reason.
-            parts = [_sanitize_for_pdf(note)]
+            heads, tail = [_sanitize_for_pdf(note)], []
         part_total = _part_total_head(report, qid) if show_score else ""
         if part_total:
-            parts.insert(0, part_total)
+            heads.insert(0, part_total)
+        parts = heads + tail
         # A full margin is written smaller, as a teacher does, and a step's extra
         # reason (its score note is already on this page, and the cover lists the
         # question) gives way rather than be written over another note. Uday Bihar
         # Board Accountancy 3319af12 (10 Oct 2026): Q12's seven notes and Q13's were
         # printed over each other down page 2 and the copy was released.
-        y = None
-        for factor in (1.0, 0.85, 0.72):
-            trial = size * factor
-            height = sum(_strip_wrap_lines(part, max_w, trial) * trial * 1.4 + 6
-                         for part in parts) + 8
-            y = _reserve_strip_slot(doc, page.number + 1, y_pref - trial, height, rect.height,
-                                    forward_only=forward_only, allow_overlap=False)
-            if y is not None:
-                size = trial
-                break
+        #
+        # Nothing here may write over a note already on this page. Until 26 Nov 2026
+        # the last resort was a deliberate overlap, on the reasoning that the
+        # feedback-overlap preflight would hold the copy before anyone saw it. Since
+        # build 136 a held copy is uploaded anyway, so the overlap reached readers:
+        # the Bihar and UP English SME round of 25 Nov 2026 failed 22 of 23 copies,
+        # most of them for "overlapping of comments", against 5,900 overlapping notes
+        # in that batch. The ladder degrades instead - the whole note, then the score
+        # on its own, then nothing at all.
+        #
+        # Dropping the reason costs the reader nothing: the cover's "Where marks were
+        # lost" already carries every reason in full (_report_strip_lost takes all of
+        # them, with no cap) and the band grows to fit them (_report_strip_height).
+        # Dropping the entry outright still leaves the tick and the circled mark drawn
+        # on the answer itself, and a question that ends with no mark anywhere is
+        # caught by preflight's blocking "question-not-shown".
+        def _fit(items: list[str]) -> "tuple[float | None, float, float]":
+            for factor in (1.0, 0.85, 0.72):
+                trial = size * factor
+                tall = sum(_strip_wrap_lines(part, max_w, trial) * trial * 1.4 + 6
+                           for part in items) + 8
+                slot = _reserve_strip_slot(doc, page.number + 1, y_pref - trial, tall,
+                                           rect.height, forward_only=forward_only,
+                                           allow_overlap=False)
+                if slot is not None:
+                    return slot, trial, tall
+            return None, size, 0.0
+
+        y, size, height = _fit(parts)
+        if y is None and tail and heads:
+            # The score still fits where the score and its reason together did not.
+            parts = heads
+            y, size, height = _fit(parts)
         if y is None:
-            if not show_score:
-                return None
-            y = _reserve_strip_slot(doc, page.number + 1, y_pref - size, height, rect.height,
-                                    forward_only=forward_only)
+            _note_strip_overflow(qid, page.number + 1)
+            return None
         baseline = y + size
         for part in parts:
             baseline = _draw_handwritten_remark(page, x0, baseline, part, max_width=max_w, size=size)
@@ -2792,6 +2880,19 @@ _UNANCHORED: dict[str, int] = {}
 def _note_unanchored(qid: str, count: int) -> None:
     if count > 0:
         _UNANCHORED[str(qid or "?")] = _UNANCHORED.get(str(qid or "?"), 0) + count
+
+
+# Margin notes the strip had no room for without writing over one already there.
+# Same reasoning as _UNANCHORED and read back the same way: a note that was not
+# drawn is a fact about the copy, and the alternative this replaced - printing it
+# through its neighbour - is what the 25 Nov 2026 SME round rejected. The question
+# keeps its tick and circled mark on the answer, and the cover keeps the reason.
+_STRIP_OVERFLOW: dict[str, int] = {}
+
+
+def _note_strip_overflow(qid: str, page_no: int) -> None:
+    key = f"{str(qid or '?')}|p{int(page_no)}"
+    _STRIP_OVERFLOW[key] = _STRIP_OVERFLOW.get(key, 0) + 1
 
 
 def _page_ink(doc: "fitz.Document | None", page_no: int) -> tuple:
@@ -4086,10 +4187,27 @@ def _render_question_marks(student_doc: fitz.Document, m, my_lines: list[dict],
                     tick_size = min(tick_size, 12.0)
                     mark_dx = tick_size * 1.5 + circle_size * 1.9 + 6
 
-            # Any positive award gets one tick, including partial credit. Only a
-            # completely wrong, attempted zero-credit step gets a cross.
+            # Full marks tick; part marks get the struck half tick; a completely wrong,
+            # attempted zero-credit step gets a cross. This rung used to read "any
+            # positive award gets one tick, including partial credit", so a step that
+            # earned 0.5 of 2 was marked exactly like one that earned all of it.
+            # MEASURED over 91 CA copies: 534 of 2,172 step marks (25%) were partial
+            # credit drawn as a clean tick, and 64 criteria that scored nothing and were
+            # marked not met sat inside those ticks with no cross anywhere, because
+            # criteria ending on one written row are merged and the merged award is what
+            # is tested here. The CA faculty reported it three times over: "items and
+            # figures are incorrect ... not marked as incorrect" (row 2), "answers are
+            # not matching but still marks are given" (row 18), "not checked properly
+            # over marks given" (row 13). teacher_layout.draw_answer has the same rule;
+            # this is the path that draws most CA step marks.
+            # CA only, for the same reason as _draw_sheet_verdict: other categories'
+            # reviewers asked for one tick on any positive award.
+            part_step = (not zero_step and max_step
+                         and float(awarded) < float(max_step) - 1e-6
+                         and bool(getattr(render_report, "whole_total", False)))
             if not zero_step:
-                _draw_tick(pg, tick_x, y_mark, size=tick_size, seed=sstep + "t")
+                (_draw_half_tick if part_step else _draw_tick)(
+                    pg, tick_x, y_mark, size=tick_size, seed=sstep + "t")
                 _note_mark(pl["page"], _tick_box(tick_x, y_mark, tick_size))
                 marked_on_sheet = True
             elif zero_step and not missing_step:
@@ -4108,7 +4226,7 @@ def _render_question_marks(student_doc: fitz.Document, m, my_lines: list[dict],
             if zero_step and not missing_step:
                 radius = x_size / 2
                 _record_draw(qid, "step", pl["page"], _cross_box(tick_x, y_mark, x_size),
-                             line=pl, criteria=g["criteria"], score=0)
+                             line=pl, criteria=g["criteria"], score=0, kind="cross")
             else:
                 _draw_number_in_circle(pg, mark_x, y_mark, mark_text,
                                        size=circle_size, seed=sstep)
@@ -4116,7 +4234,8 @@ def _render_question_marks(student_doc: fitz.Document, m, my_lines: list[dict],
                 _record_draw(qid, "step", pl["page"],
                              (tick_x, y_mark - radius, mark_x + radius, y_mark + radius),
                              line=pl, criteria=g["criteria"], score=awarded,
-                             numeral_bbox=(mark_x - radius, y_mark - radius, mark_x + radius, y_mark + radius))
+                             numeral_bbox=(mark_x - radius, y_mark - radius, mark_x + radius, y_mark + radius),
+                             kind=("half" if part_step else "tick"))
             if strict and tick_x >= cwp:
                 _STRIP_SLOTS.setdefault(id(student_doc), {}).setdefault(pl["page"], []).append(
                     (y_mark - radius, y_mark + radius))
@@ -5765,6 +5884,7 @@ def _build_evaluated_pdf(student_pdf_bytes: bytes, student_filename: str,
     # This preserves OCR geometry and avoids cutting circles at a page boundary.
     _CONTENT_W.clear()
     _UNANCHORED.clear()
+    _STRIP_OVERFLOW.clear()
     # Cleared wholesale, not by id: the pages marks are placed on belong to the
     # `widened` document built just below, and a freed id() is handed straight back
     # out by CPython — so keying the reset on any one document let the NEXT sheet
@@ -5813,6 +5933,12 @@ def _build_evaluated_pdf(student_pdf_bytes: bytes, student_filename: str,
     # score the page cannot account for.
     try:
         report.unanchored_step_qids = sorted(_UNANCHORED)
+    except (AttributeError, ValueError):
+        pass
+    # Margin notes the strip could not place without overlapping. Named here so a
+    # crowded copy is diagnosable, which is the one thing the old overlap did give.
+    try:
+        report.strip_overflow = sorted(_STRIP_OVERFLOW)
     except (AttributeError, ValueError):
         pass
 

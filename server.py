@@ -1,4 +1,4 @@
-"""FastAPI backend used by both the desktop EXE and hosted web build.
+﻿"""FastAPI backend used by both the desktop EXE and hosted web build.
 
 Every main action requires a signed-in PW Google token and fails closed against
 the PW app allowlist. All provider work is delegated to pw_access helpers.
@@ -36,6 +36,7 @@ import categories
 import grading_engine
 import collections
 import pw_access
+import pw_proxy_setup  # noqa: F401  (kit switches, see that module)
 import requests
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -101,7 +102,7 @@ APP_DIR = (
     else os.path.dirname(os.path.abspath(__file__))
 )
 STATIC_DIR = os.path.join(HERE, "static")
-BUILD_ID = "2026.11.25.175-review-per-test"
+BUILD_ID = "2026.11.28.178-long-upload-rejected"
 # PWSkillsChecker.exe (run_skills.py) is this same server showing only the PW Skills page,
 # for the PW Skills team (14 Nov 2026). Its own build id keeps either launcher from joining
 # the other's server, so the two can run side by side on one computer.
@@ -121,6 +122,7 @@ _REJECTED_UPLOAD_CODES = frozenset({
     "NOT_AN_ANSWER_SHEET",       # typed/printed pages, notes, an unrelated or blank upload
     "WRONG_QUESTION_PAPER",      # a real answer sheet, written for another test
     "DUPLICATE_UPLOAD",          # the same file already graded in this batch
+    "DAMAGED_UPLOAD",            # the file did not upload whole: the student must send it again
     # A genuine copy with a line aimed at the grader is still a student's paper: it is
     # graded and flagged (pipeline.grade_prepared, 29 Oct 2026), never rejected.
 })
@@ -2330,16 +2332,23 @@ def _run_job(payload: dict) -> None:
                 from key_rubric import complete_step_rubric, rubric_flavor
                 from pipeline import _category_rules
                 rubric_usage: dict = {}
+                rubric_refused: list = []
                 exam_package, fixed_steps = complete_step_rubric(
                     exam_package, payload.get("ak_bytes"), ak_text_layer,
                     google_token=cfg.google_token, task_id=cfg.task_id,
                     filename=payload.get("ak_name") or "key", usage_out=rubric_usage,
                     subject=payload.get("subject") or "", flavor=rubric_flavor(cfg),
-                    category_rules=_category_rules(cfg))
+                    category_rules=_category_rules(cfg), refused_out=rubric_refused)
                 if fixed_steps:
                     with _LOCK:
                         JOBS[job_id]["key_rubric_usage"] = rubric_usage
                         JOBS[job_id]["key_rubric_qids"] = list(fixed_steps)
+                # A refused scheme means that question shows a total and no step marks,
+                # which is what two CA SMEs failed a copy for. Kept whether or not any
+                # other question was fixed, so the gap can be counted per paper.
+                if rubric_refused:
+                    with _LOCK:
+                        JOBS[job_id]["key_rubric_refused"] = list(rubric_refused)
             except Exception as exc:  # noqa: BLE001 - see key_rubric.py
                 _log_error("the key's step marks could not be set for the paper", exc)
         # A key the tool wrote carries its own step marks: frozen into the package

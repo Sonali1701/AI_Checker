@@ -3816,8 +3816,27 @@ class WorkflowStore:
             pages = too_many_pages(source)
             if pages:
                 # Here and not at the download, so a copy downloaded before a restart is caught.
-                self.skip(run, row, f"Skipped: the file has {pages} pages, more than the {MAX_COPY_PAGES} an answer "
-                                    "sheet could run to, so it was not read. A person should open it.")
+                # A notice goes to the student in its place (user's decision, 28 Nov 2026): on
+                # 28 Nov this skipped 46 copies from 37 students who then got NO result at all,
+                # and of three opened by hand every one was a published document uploaded
+                # instead of the answers. A silent skip leaves the copy pending on the portal
+                # and tells the student nothing, so it is posted like any other rejection,
+                # honouring the operator's automatic-posting choice.
+                # Posted as an ordinary rejection (operator, 28 Nov 2026): the student's
+                # own file goes back with the message as the comment and 0 marks, which
+                # is what the rejection flow already does for a copy that is not a
+                # genuine answer sheet. No notice page is made for this case: the portal
+                # needs a file with a rejection and the student's own upload is that file.
+                from unreadable_notice import COMMENTS, TOO_LONG
+                row["rejection_code"] = "FILE_TOO_LONG"
+                row["rejection_reason"] = COMMENTS[TOO_LONG]
+                row["stage"], row["error"] = "rejected", ""
+                row["note"] = (f"The file has {pages} pages, more than the {MAX_COPY_PAGES} an answer sheet "
+                               "could run to, so it was not read. The student is asked in the comment to "
+                               "upload the right file.")
+                self.save(run)
+                if posting and auto_rejections(options) and not stop.is_set():
+                    self.process_rejection(run, row, portal)
                 return
             operation("checking")
             # How many copies of this test are still to check, this one included: the

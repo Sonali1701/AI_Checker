@@ -34,6 +34,7 @@ from fastapi.responses import Response
 
 import categories
 import integrated_workflow as workflow
+import skills_cohorts
 import skills_portal as portal
 
 CATEGORY = "innovation"
@@ -255,6 +256,11 @@ def owner_for(token):
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
+def courses_of(run):
+    """The batches a run checks: a cohort's list, or the one batch of an older run."""
+    return list(run.get("courses") or [run["course"]])
+
+
 class SkillsStore:
     """Runs on disk under root, one folder each; no token is ever written there."""
 
@@ -314,11 +320,15 @@ class SkillsStore:
                     found.append(run)
         return sorted(found, key=lambda run: run.get("created_at", 0), reverse=True)
 
-    def create(self, owner, course, options):
+    def create(self, owner, course, options, courses=None, cohort=""):
+        """One run for one batch, or for every batch of a cohort (courses; course is then what
+        the page shows for the run as a whole)."""
         run_id = uuid.uuid4().hex
         self.folder(run_id).mkdir(parents=True)
         run = {"id": run_id, "owner": owner, "course": course, "options": options, "status": "created", "error": "",
                "lessons": {}, "copies": [], "created_at": time.time(), "updated_at": time.time(), "skipped_elsewhere": 0}
+        if courses:
+            run["courses"], run["cohort"] = list(courses), str(cohort or "")
         self.save(run)
         return run
 
@@ -328,7 +338,8 @@ class SkillsStore:
         for copy in run["copies"]:
             counts[copy["stage"]] = counts.get(copy["stage"], 0) + 1
         return {key: run[key] for key in ("id", "course", "options", "status", "error", "created_at", "updated_at",
-                                          "skipped_elsewhere")} | {"counts": counts, "copies": len(run["copies"])}
+                                          "skipped_elsewhere")} | {"counts": counts, "copies": len(run["copies"]),
+                                                                   "batches": len(courses_of(run)), "cohort": run.get("cohort", "")}
 
     def is_active(self, run_id):
         with self.lock:
@@ -336,11 +347,13 @@ class SkillsStore:
             return bool(handle and handle["thread"].is_alive())
 
     def in_other_runs(self, run):
-        """Copies another run of this batch is still working on: checked once, not again."""
+        """Copies another run of these batches is still working on: checked once, not again."""
+        mine = {course["id"] for course in courses_of(run)}
         taken = set()
         for other in self.runs_of(run["owner"]):
-            if other["id"] != run["id"] and other["course"]["id"] == run["course"]["id"]:
-                taken |= {copy["id"] for copy in other["copies"] if copy["stage"] in (*TO_CHECK, READY, POSTING)}
+            if other["id"] != run["id"] and mine & {course["id"] for course in courses_of(other)}:
+                taken |= {copy["id"] for copy in other["copies"] if copy["stage"] in (*TO_CHECK, READY, POSTING)
+                          and copy.get("course_id", "") in mine}
         return taken
 
     # Running.
@@ -386,7 +399,7 @@ class SkillsStore:
         try:
             client = self.sign_in.client()
             self.settle_posts(run, client)
-            self.collect(run, client)
+            self.collect(run, client, stop)
             self.prepare_lessons(run, client, authorization, stop)
             self.check_all(run, client, authorization, stop)
             status = "stopped" if stop.is_set() else "done"
@@ -414,28 +427,44 @@ class SkillsStore:
             self.change(run, copy, stage=READY, operation="",
                         note="The last post did not reach the portal. It has not been evaluated; post it again.")
 
-    def collect(self, run, client):
+    def collect(self, run, client, stop=None):
+        """The not-evaluated copies of every batch of the run, batch by batch in the order
+        given, each batch oldest first. Saved after each batch, so a cohort's copies appear
+        on the page as they are found."""
         options = run["options"]
-        rows = client.submissions(run["course"]["id"], titles=options.get("titles") or (), most=0,
-                                  learners=options.get("learners") or ())
         known = {copy["id"] for copy in run["copies"]}
         elsewhere = self.in_other_runs(run)
         added = skipped = 0
         room = int(options.get("most_copies") or 0) - len(run["copies"]) if options.get("most_copies") else None
+        batches = courses_of(run)
+        for number, course in enumerate(batches, 1):
+            if stop is not None and stop.is_set() or room is not None and added >= room:
+                break
+            if len(batches) > 1:
+                with self.lock:
+                    run["collecting"] = f"Fetching batch {number} of {len(batches)}: {course.get('title', '')}"
+                    self.save(run)
+            rows = client.submissions(course["id"], titles=options.get("titles") or (), most=0,
+                                      learners=options.get("learners") or ())
+            with self.lock:
+                # Oldest first: the list is newest first and the learners who waited longest go first.
+                for row in reversed(rows):
+                    if row["id"] in known:
+                        continue
+                    if row["id"] in elsewhere:
+                        skipped += 1
+                        continue
+                    if room is not None and added >= room:
+                        break
+                    known.add(row["id"])
+                    run["copies"].append({**row, "batch": course.get("title", ""), "stage": QUEUED, "attempts": 0,
+                                          "operation": "", "note": "", "marks": None, "feedback": "", "reasons": [],
+                                          "stage_at": time.time()})
+                    added += 1
+                run["skipped_elsewhere"] = skipped
+                self.save(run)
         with self.lock:
-            # Oldest first: the list is newest first and the learners who waited longest go first.
-            for row in reversed(rows):
-                if row["id"] in known:
-                    continue
-                if row["id"] in elsewhere:
-                    skipped += 1
-                    continue
-                if room is not None and added >= room:
-                    break
-                run["copies"].append({**row, "stage": QUEUED, "attempts": 0, "operation": "", "note": "",
-                                      "marks": None, "feedback": "", "reasons": [], "stage_at": time.time()})
-                added += 1
-            run["skipped_elsewhere"] = skipped
+            run.pop("collecting", None)
             self.save(run)
 
     def prepare_lessons(self, run, client, authorization, stop):
@@ -788,7 +817,24 @@ def install(app, require_allowed, grade, root, paper_checker=None):
         owner = await access(request, authorization)
         payload = await request.json()
         course = payload.get("course") if isinstance(payload, dict) else None
-        if not isinstance(course, dict) or not SAFE_ID.match(str(course.get("id") or "")):
+        # A cohort: every batch still ticked, checked in one run (skills_cohorts.py).
+        courses, cohort = [], ""
+        if isinstance(payload, dict) and payload.get("courses"):
+            listed = payload.get("courses")
+            if not isinstance(listed, list) or len(listed) > skills_cohorts.MOST_BATCHES_PER_RUN:
+                raise HTTPException(400, f"Choose at most {skills_cohorts.MOST_BATCHES_PER_RUN} batches for one run")
+            seen = set()
+            for item in listed:
+                if not isinstance(item, dict) or not SAFE_ID.match(str(item.get("id") or "")):
+                    raise HTTPException(400, "A chosen batch is not one the portal listed")
+                if item["id"] not in seen:
+                    seen.add(item["id"])
+                    courses.append({"id": str(item["id"]), "title": str(item.get("title") or "")[:300]})
+            cohort = str(payload.get("cohort") or "")[:100]
+            course = {"id": courses[0]["id"],
+                      "title": f"Cohort {cohort}: {len(courses)} batch{'es' if len(courses) != 1 else ''}" if cohort
+                               else f"{len(courses)} batches"}
+        elif not isinstance(course, dict) or not SAFE_ID.match(str(course.get("id") or "")):
             raise HTTPException(400, "Choose a batch first")
         try:
             learners = [part.strip() for part in re.split(r"[,;\n]", str(payload.get("learners") or "")) if part.strip()]
@@ -801,9 +847,53 @@ def install(app, require_allowed, grade, root, paper_checker=None):
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, str(exc) if "phone" in str(exc) else "Check the numbers on the form")
         portal_call(store.sign_in.client)
-        run = store.create(owner, {"id": str(course["id"]), "title": str(course.get("title") or "")}, options)
+        if courses:
+            run = store.create(owner, course, options, courses=courses, cohort=cohort)
+        else:
+            run = store.create(owner, {"id": str(course["id"]), "title": str(course.get("title") or "")}, options)
         store.start(run["id"], authorization)
         return public(store.read(run["id"]))
+
+    @router.post("/cohort-sheet")
+    async def cohort_sheet(request: Request, authorization: str | None = Header(None)):
+        """The cohorts in a sheet: a Google Sheet link (JSON {"url"}) or an uploaded Excel/CSV file."""
+        await access(request, authorization)
+        try:
+            if request.headers.get("content-type", "").startswith("multipart/"):
+                form = await request.form()
+                upload = form.get("file")
+                if upload is None or not hasattr(upload, "read"):
+                    raise skills_cohorts.CohortSheetError("Choose the cohort sheet file")
+                data = await upload.read()
+                if len(data) > 5 * 1024 * 1024:
+                    raise skills_cohorts.CohortSheetError("The file is larger than a cohort sheet (5 MB)")
+                cohorts = await run_in_threadpool(skills_cohorts.parse, data, str(upload.filename or "sheet.csv"))
+            else:
+                payload = await request.json()
+                url = str((payload or {}).get("url") or "").strip()
+                if not url.startswith("https://docs.google.com/spreadsheets/"):
+                    raise skills_cohorts.CohortSheetError("Paste the Google Sheet's link (docs.google.com/spreadsheets/...)")
+                token = request.headers.get("x-google-sheets-token", "").strip()
+                if token:
+                    cohorts = await run_in_threadpool(skills_cohorts.read_connected, url, token)
+                else:
+                    cohorts = await run_in_threadpool(skills_cohorts.read_link, url)
+        except skills_cohorts.NeedsGoogle as exc:
+            raise HTTPException(409, str(exc))
+        except skills_cohorts.CohortSheetError as exc:
+            raise HTTPException(400, str(exc))
+        return {"cohorts": cohorts}
+
+    @router.post("/cohorts/resolve")
+    async def resolve_cohort(request: Request, authorization: str | None = Header(None)):
+        """Each batch name found on the admin portal (exact name), for the page to tick."""
+        await access(request, authorization)
+        payload = await request.json()
+        names = [" ".join(str(name).split()) for name in (payload or {}).get("names") or [] if str(name).strip()]
+        if not names or len(names) > skills_cohorts.MOST_BATCHES_PER_RUN:
+            raise HTTPException(400, f"Give between 1 and {skills_cohorts.MOST_BATCHES_PER_RUN} batch names")
+        client = portal_call(store.sign_in.client)
+        return {"batches": await run_in_threadpool(portal_call, skills_cohorts.resolve, client, names)}
 
     @router.get("/runs/{run_id}")
     async def run_detail(run_id: str, request: Request, authorization: str | None = Header(None)):

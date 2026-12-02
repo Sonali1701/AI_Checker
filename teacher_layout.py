@@ -200,7 +200,7 @@ class Mark:
     qid: str
     role: str                 # "answer" (whole answer / MCQ), "step" (criteria), "verdict" (bare cross)
     page: int
-    kind: str                 # "tick" or "cross"
+    kind: str                 # "tick" (full marks), "half" (some marks), "cross" (none)
     value: float | None       # what the circle shows, None for a bare cross
     anchor: fitz.Rect         # the row the mark stands beside (page coords)
     line_id: str              # the line the grader anchored (what certificates name)
@@ -1072,7 +1072,7 @@ class TeacherLayout:
             else:
                 rad = (1.9 if "." in pr._fmt_mark(float(value)) else 1.8) * self.circle_s * k + 1.5
                 cw = 2 * rad + 4
-            return rad, cw, (self.tick_w if kind == "tick" else self.cross) * k
+            return rad, cw, (self.tick_w if kind in ("tick", "half") else self.cross) * k
 
         reviewed = self.reviewed_evidence is not None
         placement_error = None
@@ -1081,7 +1081,7 @@ class TeacherLayout:
             try:
                 gx, cx, dy = self.place(line, r, content_w, glyph_w, circle_w, radius,
                                         edge=self.edge_for(line),
-                                        **({'stroke_height':(1.05*self.tick_h if kind=='tick' else self.cross)*k}
+                                        **({'stroke_height':(1.05*self.tick_h if kind in ('tick','half') else self.cross)*k}
                                            if reviewed else {}))
                 break
             except ValueError as exc:
@@ -1109,7 +1109,7 @@ class TeacherLayout:
                     r2 = r if row is line else self.mark_row(row, None)
                     try:
                         g2, c2, d2 = self.place(row, r2, content_w, gw, cw, rad, edge=self.edge_for(row),
-                            **({'stroke_height':(1.05*self.tick_h if kind=='tick' else self.cross)*kk}
+                            **({'stroke_height':(1.05*self.tick_h if kind in ('tick','half') else self.cross)*kk}
                                if reviewed else {}))
                     except ValueError:
                         if not reviewed:
@@ -1123,8 +1123,9 @@ class TeacherLayout:
                 if found:
                     break
         yc = (r.y0 + r.y1) / 2 + dy
-        if kind == "tick":
-            pr._draw_tick(page, gx, yc + 0.32 * self.tick_h * k, size=self.tick_s * k, seed=seed)
+        if kind in ("tick", "half"):
+            draw = pr._draw_half_tick if kind == "half" else pr._draw_tick
+            draw(page, gx, yc + 0.32 * self.tick_h * k, size=self.tick_s * k, seed=seed)
             vb = fitz.Rect(gx, yc - 0.55 * self.tick_h * k, gx + self.tick_w * k, yc + 0.5 * self.tick_h * k)
         else:
             pr._draw_cross(page, gx + self.cross * k / 2, yc, size=self.cross * k, seed=seed)
@@ -1283,13 +1284,28 @@ class TeacherLayout:
                     chosen = (top, hs, rs, head_lines, reason_lines, height)
                     break
         if chosen is None:
-            hs, rs, head_lines, reason_lines, height = self._entry_metrics(
-                q, reason, ladder[-1], False)
-            top = max(_STRIP_TOP, min(yc - hs * 0.8, H - 8 - height))
-            self.occupied.setdefault(pno, []).append((top, top + height))
+            # Nothing fits any more, so draw nothing. Until 26 Nov 2026 this rung
+            # wrote the score line at its row "over whatever is there": `top` clamps
+            # to H - 8 - height, so every entry past the foot of the strip landed on
+            # the SAME y and they piled into one unreadable block. That was tolerable
+            # while margin_overflow kept the copy in-house, but since build 136 a
+            # held copy is uploaded anyway, so the pile is what the reader opens.
+            # Bihar and UP English, SME round of 25 Nov 2026: 22 of 23 copies failed,
+            # most of them for "overlapping of comments", against 5,900 overlapping
+            # pairs across that batch.
+            #
+            # Nothing is lost by dropping it. The answer keeps the tick and the
+            # circled mark on its own row, and the cover's "Where marks were lost"
+            # still carries this reason in full - pdf_renderer._report_strip_lost
+            # takes every lost mark with no cap and _report_strip_height grows the
+            # band to fit them all.
             flags["reason_omitted"] = bool(reason)
             flags["margin_overflow"] = True
-            chosen = (top, hs, rs, head_lines, reason_lines, height)
+            flags["margin_dropped"] = True
+            self.entry_flags[(pno, q.qid)] = flags
+            print(f"[layout] {q.qid}: margin full on page {pno}, score line not drawn "
+                  f"(its mark is on the answer, its reason is on the cover)", flush=True)
+            return None
         top, hs, rs, head_lines, reason_lines, height = chosen
         self.entry_flags[(pno, q.qid)] = flags
         y = top + hs
@@ -1395,7 +1411,19 @@ class TeacherLayout:
                     continue
                 last = qa if objective or self.reviewed_evidence is not None else max(live, key=lambda l: (l.page, l.yc))
                 end = last if objective else self.point_end(last, own_stops - {last.lid})
-                kind = "tick" if q.score > 0 else "cross"
+                # Same three-way verdict as the step marks below: a descriptive answer
+                # that earned 1 of 10 is not a correct answer, and a clean tick beside
+                # it is what "over marks given" (sheet row 13) describes. Objective
+                # items keep the old binary mark: they are right or wrong, and a struck
+                # tick beside an MCQ would read as a correction rather than a part mark.
+                if q.score <= 0:
+                    kind = "cross"
+                elif (not objective and q.max_score
+                      and float(q.score) < float(q.max_score) - 1e-6
+                      and bool(getattr(self.report, "whole_total", False))):
+                    kind = "half"
+                else:
+                    kind = "tick"
                 m = self.draw_mark(sheet, end, q, "answer", kind, q.score, seed=f"{q.qid}:a",
                                    maximum=q.max_score, anchor_lid=(qa or last).lid,
                                    question_total=True,
@@ -1508,7 +1536,21 @@ class TeacherLayout:
                 groups[last]["idx"].extend(orphan[2])
             for key in order:
                 g = groups[key]
-                kind, value = ("tick", g["awarded"]) if g["awarded"] > 0 else ("cross", None)
+                # Full marks tick, nothing crosses, and anything between gets the half
+                # tick. Until 1 Dec 2026 this read `("tick", awarded) if awarded > 0`,
+                # so a group that earned 0.5 of 2 carried the same clean tick as one
+                # that earned all of it, and the criteria inside it that scored nothing
+                # were never crossed at all, because criteria ending on one written row
+                # are merged above and the merged award is what is tested. 534 of 2,172
+                # CA step marks (25%) were partial credit ticked as correct, hiding 64
+                # wholly-failed criteria worth 43.25 marks. See _draw_half_tick.
+                if g["awarded"] <= 0:
+                    kind, value = "cross", None
+                elif (g["max"] > 0 and g["awarded"] < g["max"] - 1e-6
+                      and bool(getattr(self.report, "whole_total", False))):
+                    kind, value = "half", g["awarded"]
+                else:
+                    kind, value = "tick", g["awarded"]
                 start_line = self.lines.get(g["start"], g["line"])
                 m = self.draw_mark(sheet, g["line"], q, "step", kind, value,
                                    seed=f"{q.qid}:{g['idx'][0]}", criteria=tuple(g["idx"]),
@@ -1659,6 +1701,8 @@ class TeacherLayout:
                 prev_end = top + height + 4
                 box = self.draw_entry(sheet, e["line"], e["q"], e["reason"],
                                       preferred_yc=top + hs * 0.8, base_shrink=shrink)
+                if box is None:
+                    continue            # the margin was full; nothing was drawn
                 manifest.append({"qid": e["q"].qid, "role": "feedback", "page": pno,
                                  "bbox": [box.x0, box.y0, box.x1, box.y1],
                                  "score": None if getattr(e['q'],'review_note',False) else e["q"].score,
@@ -1686,6 +1730,8 @@ class TeacherLayout:
             try:
                 box = self.draw_entry(sheet, line, stub, uncounted_note(extra),
                                       base_shrink=1.0)
+                if box is None:
+                    continue            # the margin was full; nothing was drawn
                 manifest.append({"qid": stub.qid, "role": "uncounted", "page": line.page,
                                  "bbox": [box.x0, box.y0, box.x1, box.y1],
                                  "line_id": line.lid})
@@ -1777,6 +1823,15 @@ class TeacherLayout:
         report.render_requirements = requirements
         try:
             report.unanchored_step_qids = sorted(self.unanchored)
+        except (AttributeError, ValueError):
+            pass
+        # Entries the margin had no room for. They are not on the sheet, so they
+        # leave no manifest row; naming them here keeps a crowded copy diagnosable,
+        # which is the one thing the old overlapping last resort did give.
+        try:
+            report.strip_overflow = sorted(
+                f"{qid}|p{pno}" for (pno, qid), f in self.entry_flags.items()
+                if f.get("margin_dropped"))
         except (AttributeError, ValueError):
             pass
         buf = BytesIO()

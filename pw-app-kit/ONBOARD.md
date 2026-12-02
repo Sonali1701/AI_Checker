@@ -1,9 +1,18 @@
 # PW App Kit v2 - Short Onboarding
 
+## Decide First
+
+The app's owner decides two things before any code changes:
+
+1. **Exact app name**: the same spelling everywhere, for example `AI_QC`.
+2. **Unit of work**: the one thing counted to measure how much work was done,
+   for example AI_QC counts `No. of questions`.
+
 ## Human Step
 
 In the control sheet `Whitelisted` tab, add the exact app name as a row-1
-header and list allowed `@pw.live` emails below it.
+header and list allowed `@pw.live` emails below it. Ask the platform owner to
+add the app and its unit to the `Key Map`.
 
 ## Developer Step
 
@@ -34,8 +43,8 @@ pw_access.gemini_generate(token, model="gemini-2.5-flash", request=req,
 Use the same `task_id` for every AI call in that task. Without one, the job's
 volume cannot be totalled and shows blank on the dashboard.
 
-`count` = what THIS call processed (one call doing 3 pages sends 3). Keep
-`input_unit` the same across the app.
+`count` = what THIS call processed (one call doing 3 pages sends 3).
+`input_unit` = the unit decided above, the same across the app.
 
 ## Logging Rule
 

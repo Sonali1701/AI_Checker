@@ -4,10 +4,13 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
+import random
 import re
+import time
 from dataclasses import dataclass, field
 
 import pw_access
+import pw_proxy_setup  # noqa: F401  (kit switches, see that module)
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -215,11 +218,29 @@ def _is_auth_error(data: dict) -> bool:
     return any(k in blob for k in ("unauthorized", "invalid", "credential", "app_key", "app_id", "forbidden"))
 
 
-# The proxy is a Vercel function with a hard ~4 MB request limit and no blob-upload
-# path for Mathpix — so each page image must be sent comfortably under that. High-res
-# phone scans (CA answer booklets especially) blow straight past it as raw PNG.
+# Since kit 2026-11-27 the kit itself moves a Mathpix image of 300 KB or more to
+# Google storage, so the proxy's ~4 MB Vercel request limit is no longer the binding
+# constraint. Shrinking still earns its place: it is what the inline fallback needs
+# if storage is unavailable, and smaller pages are faster and cheaper to OCR. High-res
+# phone scans (CA answer booklets especially) are megabytes apiece as raw PNG.
 _OCR_MAX_EDGE = 2200          # ~185 dpi on A4 — plenty for handwriting OCR
 _OCR_TARGET_BYTES = 1_500_000  # binary size; base64 adds ~33%
+
+# A 5xx from the proxy is the gateway failing, not Mathpix answering: the page was very
+# likely never read. The kit already opts Mathpix into retrying a dropped connection for
+# exactly this reason ("a retry can occasionally bill one Mathpix page twice - a few
+# paise. Worth it where losing a page loses the job"), but a 500 arrives as a reply
+# rather than as a broken socket, so that switch never saw it.
+#
+# MEASURED 2026-11-30: two copies were skipped after three full attempts each on
+# "mathpix proxy error 500: Unexpected token '<'" - an HTML error page from the gateway.
+# One was a 2-page sheet sending 250 and 440 KB, so nothing about it was too big; the
+# payloads across all four failing copies peaked at 1.89 MB against a limit near 4.5 MB.
+# Retrying the one page costs one page read; the whole-copy retry it replaces re-read
+# every page of a 20-page booklet, three times over.
+_PROXY_RETRY_STATUSES = frozenset((500, 502, 503, 504))
+_PROXY_RETRY_ATTEMPTS = 3
+_PROXY_RETRY_BACKOFF = 2.0
 
 
 def _shrink_for_ocr(png_bytes: bytes) -> tuple[bytes, str, float]:
@@ -246,6 +267,30 @@ def _shrink_for_ocr(png_bytes: bytes) -> tuple[bytes, str, float]:
         return data, "image/jpeg", scale
     except Exception:
         return png_bytes, "image/png", 1.0
+
+
+def _reencode_for_ocr(sent_bytes: bytes):
+    """The same picture, at the SAME pixel size, encoded differently, or None.
+
+    Only the bytes change, never the geometry, so a bbox that comes back maps onto the
+    original page through exactly the `scale` the first send already used.
+
+    This exists for Mathpix's own "Internal error", which it returns for a particular
+    image over and over while reading every other page of the same booklet correctly
+    (MEASURED 2026-11-30 on a 17-page Class 12 Biology sheet, page 11, twice). A fresh
+    encoding of the same pixels is the one cheap thing that can shift it.
+    """
+    try:
+        with Image.open(io.BytesIO(sent_bytes)) as img:
+            flat = img.convert("RGB")
+            buf = io.BytesIO()
+            flat.save(buf, format="JPEG", quality=90, optimize=True)
+        data = buf.getvalue()
+        if not data or data == sent_bytes:
+            return None
+        return data, "image/jpeg"
+    except Exception:  # noqa: BLE001 - the page is already failing; keep the first error
+        return None
 
 
 def paper_crop(png_bytes: bytes):
@@ -398,26 +443,44 @@ def ocr_page(
     width, height = img.size
 
     send_bytes, mime, scale = _shrink_for_ocr(png_bytes)
-    payload = {
-        "src": f"data:{mime};base64," + base64.standard_b64encode(send_bytes).decode("utf-8"),
-        "formats": ["text"],
-        # Mathpix rejects line data and word data in the same request. Line
-        # geometry is required for question ownership and step marks; optional
-        # word-level highlights must not break OCR or add an unbudgeted call.
-        "include_line_data": True,
-        # Orientation is normalized before OCR; contours must remain in that frame.
-        "auto_rotate_confidence_threshold": 1,
-        # leave math_inline_delimiters / math_display_delimiters at defaults
-    }
+
+    def read(image: bytes, image_mime: str) -> dict:
+        payload = {
+            "src": f"data:{image_mime};base64," + base64.standard_b64encode(image).decode("utf-8"),
+            "formats": ["text"],
+            # Mathpix rejects line data and word data in the same request. Line
+            # geometry is required for question ownership and step marks; optional
+            # word-level highlights must not break OCR or add an unbudgeted call.
+            "include_line_data": True,
+            # Orientation is normalized before OCR; contours must remain in that frame.
+            "auto_rotate_confidence_threshold": 1,
+            # leave math_inline_delimiters / math_display_delimiters at defaults
+        }
+        for attempt in range(_PROXY_RETRY_ATTEMPTS):
+            try:
+                return pw_access.mathpix_ocr(
+                    google_token,
+                    request=payload,
+                    filename=filename,
+                    # No input_unit: mathpix_ocr has no such parameter (the proxy records
+                    # Mathpix usage in pages itself). Passing it raises TypeError.
+                    count=1,
+                    task_id=task_id,
+                )
+            except pw_access.PWAccessError as exc:
+                last = attempt == _PROXY_RETRY_ATTEMPTS - 1
+                if last or getattr(exc, "status_code", None) not in _PROXY_RETRY_STATUSES:
+                    raise
+                wait = _PROXY_RETRY_BACKOFF * (2 ** attempt) * (0.75 + random.random() * 0.5)
+                print(f"[ocr] page {page_num}: the proxy answered "
+                      f"{getattr(exc, 'status_code', '?')}, reading this page again in "
+                      f"{wait:.0f}s", flush=True)
+                time.sleep(wait)
+        raise AssertionError("unreachable")  # pragma: no cover
+
     if not google_token or not task_id:
         raise PermissionError("A signed-in PW user and task_id are required.")
-    data = pw_access.mathpix_ocr(
-        google_token,
-        request=payload,
-        filename=filename,
-        count=1,
-        task_id=task_id,
-    )
+    data = read(send_bytes, mime)
     if "error" in data:
         info = data.get("error_info") or {}
         err_id = (info.get("id") or "").lower()
@@ -426,7 +489,27 @@ def ocr_page(
         if err_id in _SOFT_MATHPIX_ERROR_IDS:
             # No usable content on this page — degrade gracefully.
             return PageOCR(page=page_num, image_width=width, image_height=height, lines=[])
-        raise RuntimeError(f"Mathpix error on page {page_num}: {data['error']}")
+        # Mathpix's own "Internal error" on one page used to kill the whole copy, and the
+        # workflow's answer was to grade the copy again from the start, re-reading every
+        # good page with it. MEASURED 2026-11-30: one 17-page Class 12 Biology sheet failed
+        # on its page 11 on every attempt, in two separate runs, while its other 16 pages
+        # read correctly, so the error is fixed to the page and repeating the copy can
+        # never clear it. Re-encoding the same picture gives Mathpix different bytes to
+        # chew on, which is the one thing that has a chance, and it costs one page read
+        # instead of seventeen. A second failure raises as before.
+        again = _reencode_for_ocr(send_bytes)
+        if again is None:
+            raise RuntimeError(f"Mathpix error on page {page_num}: {data['error']}")
+        print(f"[ocr] page {page_num}: Mathpix said {data['error']!r}; re-encoding the "
+              f"page and reading it once more", flush=True)
+        data = read(*again)
+        if "error" in data:
+            retry_id = ((data.get("error_info") or {}).get("id") or "").lower()
+            if retry_id in _SOFT_MATHPIX_ERROR_IDS and not _is_auth_error(data):
+                # The re-encode must not cost a page its graceful degrade.
+                return PageOCR(page=page_num, image_width=width, image_height=height, lines=[])
+            raise RuntimeError(f"Mathpix error on page {page_num}: {data['error']}")
+        print(f"[ocr] page {page_num}: the re-encoded page read correctly", flush=True)
     if "line_data" not in data and "text" not in data:
         # Neither a result nor an error — an unrecognized shape (e.g. a proxy
         # envelope) would otherwise read as "0 lines" and silently degrade every
@@ -477,7 +560,7 @@ def ocr_page(
 
 # Pages are independent and each call is I/O-bound on the proxy (~2-4s), so this is
 # wall-clock straight off an 18-page booklet: 4 workers is 5 waves, 6 is 3. Raised only
-# once 429 joined pw_access._RETRY_STATUSES — before that, throttling us for our own
+# once 429 joined pw_access._CAPACITY_STATUSES — before that, throttling us for our own
 # concurrency killed a page outright and cost every mark anchor on it.
 _OCR_CONCURRENCY = 6
 

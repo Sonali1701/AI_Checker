@@ -98,7 +98,7 @@ from paper_match import (BOOKLET_CHARS, MIN_BOOKLET_CHARS, MIN_PAPER_CHARS,
                          first_read_flags, rejection_after_look, SHEET_LOOK_MODEL,
                          LOOK_PAGES, LOOK_EDGE)
 from typed_sheets import (is_text_layer_page as _is_text_layer_page, link_only_reason,
-                          text_layer_pages, too_many_pages_reason)
+                          printed_document_reason, text_layer_pages, too_many_pages_reason)
 from strict_grading import (StrictGradeError, automatic_release_decision,
                             apply_official_objective_evidence, _choice_letter,
                             _observed_letter, option_texts_from_paper,
@@ -4416,7 +4416,26 @@ def grade_sheet(
         linked_notes.append(
             f"The largest photo in this upload is {edge} px on its long side, under "
             f"{MIN_PHOTO_EDGE} px, so some handwriting may have been misread.")
+    # An upload that did not arrive whole, for every caller that does not come through
+    # grade_copy. This goes BEFORE _render_copy because _render_copy may rewrite the file
+    # through pdf_safety.repair, and a rewritten file no longer shows the broken
+    # cross-reference table that is the evidence of truncation.
+    damaged_reason = pdf_safety.damaged_upload_reason(sa_bytes, filename)
+    if damaged_reason:
+        raise StrictGradeError("DAMAGED_UPLOAD", damaged_reason)
     sa_bytes, sa_pngs = _render_copy(sa_bytes, filename)
+    # A printed or typed document is not a handwritten answer sheet, and this is the
+    # last point before the first paid call. The check after OCR (_refuse_other_paper)
+    # decides it from the read text and cannot help a document that kills the reader:
+    # on 28 Nov 2026 the same CBSE sample question paper, uploaded by 22 students, made
+    # Mathpix answer "Internal error" on its page 6 every time, so all 22 were skipped
+    # with nothing posted. Only a category that accepts typed work (PW Skills) is exempt.
+    if not intake.typed_submissions:
+        printed_reason = printed_document_reason(sa_bytes, filename)
+        if printed_reason:
+            print(f"[paper-check] {filename or 'sheet'}: refused before OCR, {printed_reason}",
+                  flush=True)
+            raise StrictGradeError("NOT_AN_ANSWER_SHEET", printed_reason)
     # A typed submission's text pages are read from the PDF's own text layer
     # (typed_sheets.py), so Mathpix reads only its picture pages.
     typed_pages = (text_layer_pages(sa_bytes, filename, sa_pngs)
